@@ -2,7 +2,7 @@
 
 **Persistent memory for System One coding agents, by [DevLoops](https://devloops.ai).**
 
-On 24/10/2026 I have published as open source software a framework I call unified-brain: fast, cheap but also close -if not better- to frontier inner agent loops, evidence gathering for AI assisted SWE. The magic sauce is an intermediary SQLITE memory layer that facilitates retrieval, filtering and judging through System One decision models for the efficient evidence gathering — pplx-decider, an open-weights 27B (Apache-2.0) or pplx-decider-flash or Jev, a proprietary one.
+On 24/10/2026 I have published as open source software a framework I call unified-brain: fast, cheap but also close to frontier inner agent loops, evidence gathering for AI assisted SWE. The magic sauce is an intermediary SQLITE memory layer that facilitates retrieval, filtering and judging through System One decision models for the efficient evidence gathering — pplx-decider, an open-weights 27B (Apache-2.0) or pplx-decider-flash or Jev, a proprietary one.
 
 Evidence gathering is the most expensive part of -in terms of time and computational resources- getting an answer from an AI agent. So logically, a product optimizing this can be useful.
 
