@@ -1,403 +1,249 @@
 # unified-brain
 
-**Persistent memory for System One coding agents, by [DevLoops](https://devloops.ai).**
+**A loop-free coding harness with built-in guards, by [DevLoops](https://devloops.ai).**
 
-On 24/10/2026 I have published as open source software a framework I call unified-brain: fast, cheap but also close to frontier inner agent loops, evidence gathering for AI assisted SWE. The magic sauce is an intermediary SQLITE memory layer that facilitates retrieval, filtering and judging through System One decision models for the efficient evidence gathering — pplx-decider, an open-weights 27B (Apache-2.0) or pplx-decider-flash or Jev, a proprietary one.
+Most coding agents work in a loop (ReAct): think, run a tool, read the result,
+think again. Every step sends the whole conversation to the model again, so
+cost and time grow with every step.
 
-Evidence gathering is the most expensive part of -in terms of time and computational resources- getting an answer from an AI agent. So logically, a product optimizing this can be useful.
+## What ReAct is
 
-The idea behind this architecture is to address cost and environmental burdens in AI assisted SWE through architectural elegance, rather than relying primarily on brute force model scaling.
+ReAct (Reasoning + Acting) is the standard multi-turn agent loop. An LLM alternates between thinking in prose (**Thought**), calling an external tool (**Action**) and reading the tool's output (**Observation**), over and over, until it finishes a task.
 
-Unified-brain is an open source architecture that inspires to be what unreliable RAGs and not easy to scale Graph-RAGs never managed to be: a simplified way to reach cheap, fast and compute-efficient evidence gathering engines.
+It was introduced in a landmark 2022 paper by Yao et al. It is the same kind of loop that powers conventional coding agents like standard Claude Code, Cursor Agent and OpenCode when they explore a repository on their own.
 
-Unified-brain has the capability to be always up-to-date and to never depend from session memory, since all the info lives in a local SQLite updatable memory. It replaces the need for turn based LLM agents with a cheap retrieval and System One discovery algorithm that does not require energy intensive computations.
+## But ReAct is really expensive
 
-The writer is a totally separate phase that works in one go with ANY LLM the user wants.
+- **Quadratic token bloat.** Every turn appends new Thought + Action + Observation blocks to the prompt, so turn 20 re-reads all 19 previous turns. A single coding question easily balloons to 1M–2M input tokens. The pattern is `A + (A+B) + (A+B+C) + …`, N times.
 
-The agent spawned from unified-brain runs through MCP on Cursor, OpenCode or Claude Code etc. allowing you to use it through your favorite harness.
+- **Billing and prompt re-ingestion (N² across turns).** Even with modern KV caching (which avoids recomputing the math for the earlier blocks A and B), the API still has to load that growing cache from GPU HBM memory on every single turn, and it bills you for reading A twenty times over a 20-turn ReAct loop.
 
-> So to be clear here: unified-brain is not a harness but a perception layer any harness plugs in!
+- **Attention math (L² inside each turn).** Inside the transformer itself, self-attention compares every token against every preceding token. As the context length `L = A + B + C + …` grows on every turn, the attention matrix grows as L², slowing down every new token generated.
 
-The evals on two large OS libraries (xz and open62541, in `evals/` on this repo) are close enough to the frontier agents, at a fraction of their cost, that I believe this is a missing link to make AI more reliable.
+- **Prose drift and dead ends.** If the model makes one bad guess on turn 2 and opens the wrong file, that irrelevant file stays inside the attention window for the rest of the session. It distracts the model and increases the risk of hallucination.
 
-Since 23/11/2026 it also answers from plain Markdown, not only from code. On GitHub's own help centre its high-reasoning mode reached 47.75 of 50 points, 0.75 behind a Claude Fable 5.2 agent at high effort (48.5), at 41 times lower cost ($0.091 against $3.76; the footnotes there say how each figure is made); its fast mode reached 46.0 in a sixth of the agent's time (see "Not only code" below).
+## How unified-brain collapses the curve
 
-This is because the limits holding back AI are:
+unified-brain is essentially an alternative to the ReAct loop.
 
-- **The Reasoning and Hallucination Gap**:
+Instead of paying `A + (A+B) + (A+B+C) + …` across 20 sequential turns, our System One judge evaluates tiny, independent chunks in three stages:
 
-The LLM turn reasoning it is introducing uncertainty and probabilistic outcomes.
+1. Tree-sitter parsing and static embeddings, kept in an SQLite database.
+2. Semantic filtering with the Decision model (Jev).
+3. Smart grep expansion, filtered again by the Decision model (Jev).
 
-BUT.. Unified-brain's System One discovery engine breaks the task into hundreds of yes-or-no calls, so the search itself does not reason in prose and while a single decision can be wrong, no path can be invented -at least in the sense of prose drifting.
+Then it hands the evidence to the writer in a one-off call, along with the question. One single flat payload, `A + curated D`, just once.
 
-- **Context Loss and Memory Limits**:
+You turn a quadratic curve into a single flat linear step.
 
-Long-running coding tasks consume massive amounts of tokens, causing the agent to forget early instructions or lose track of large-scale architecture.
+## No context rot
 
-BUT.. Unified-brain doesn't need cached memory thanks to the SQLITE persistent layer of context it operates with. It simply retrieves what it needs on the fly: the writer reads 80 k tokens per question on average (2 k to 166 k) against 1.1–2.2 M billed tokens per question for the frontier agents, and nothing builds up across questions. Every question is independent from one another as git diffs and commits will automatically be absorbed from the project's memory layer (still working on that last part).
+Long-running coding tasks consume massive amounts of tokens. This makes the agent forget early instructions or lose track of the large-scale architecture (context rot).
 
----
+unified-brain does not need cached memory, thanks to the persistent SQLite layer of context it works with. It simply retrieves what it needs on the fly, and every answer is derived from the git diff, with no prior context calculated.
 
-Perhaps the most exciting development however from this proposed shift (established turn based exploration to System One evidence gathering) might be that avoiding unnecessary autoregressive investigation can reduce repeated weight and attention-state memory traffic. By using persistent retrieval and non-autoregressive judgments for discovery, unified-brain has a credible mechanism for reducing energy per correctly answered question — even when the conventional agent uses prompt caching.
+## Speed
 
-**Several architectural factors support this optimism:**
+The best part? With the decision model called directly (through TypeSafe), unified-brain gathers evidence in 5 seconds on medium-large repositories and complex tasks, by our own measurement.
 
-- **Fewer intermediate decoding steps—even with caching.** In a conventional full-attention agent, each generated reasoning or tool-selection token attends to the accumulated context through its KV cache. Caching avoids recomputing earlier token states, but does not eliminate the attention work and memory access needed for subsequent generation. By replacing many intermediate generated tokens with bounded non-autoregressive judgments, unified-brain can avoid those repeated accesses during discovery.
+Through OpenRouter it is slower. Measured on 327 SWE-bench Pro V2 tasks, gathering evidence took 16.6 seconds on average. Of this, 8.6 seconds is building the index of a repository seen for the first time; the judge's work is the remaining 8.0 seconds.
 
-- **Reduced KV-cache pressure.** Keeping investigation state outside the generative model can reduce the intermediate tokens whose attention states must be stored, accessed, or recomputed.
+With a custom agreement on rate limits with the provider of the decision model, we expect evidence within 1–3 seconds.
 
-- **Less attention over exploration history.** The writer can receive selected evidence without repeatedly attending to unsuccessful searches, redundant tool results, and earlier investigative discussion.
+## A different way
 
-- **Less repeated prefill work when caching misses.** Separating discovery from synthesis reduces opportunities for growing or changing prompts to trigger redundant computation.
+unified-brain makes a change in another way: one flat evidence step, then at
+most three writer turns, with fixed checks between them. No call gets a
+conversation. Nothing is carried from one turn to the next except the patch
+and what the checks reported.
 
-- **Reusable repository preparation.** Persistent symbol and history indexes spread the cost of parsing and organizing evidence across many questions.
+> **Status, 27 December 2026.** First public release of the harness. The frame
+> and the benchmark results below are measured. Test discovery (the harness
+> finding by itself how a repository's tests are run) is experimental, and its
+> known problems are listed in this file.
 
-- **Efficient execution of independent judgments.** Non-autoregressive decisions can be batched or run concurrently, creating opportunities for better hardware utilization without generating intermediate prose.
+## What is in this repository
 
-- **Reduced demand for frontier-model execution.** Reserving the generative model primarily for synthesis can reduce its total inference workload, potentially lowering the serving capacity needed for a fixed volume of tasks.
+| Part | Where | What it does |
+|---|---|---|
+| Evidence engine | the `.py` files at the top | Reads a repository with tree-sitter, keeps one SQLite index and one Semble index, and lets a small decision model pick what the writer reads. No agent loop. |
+| Guards (rogue-protector) | `guard.py`, `rogue.py`, `spec_gaming.py`, `evil_genie.py`, `reward_hacking.py` | Every shell command a model asks for is checked before it runs. A second check looks for specification gaming in a finished change (beta). |
+| The app (rogue-protector) | `app/` | A desktop window: keys and models, the log, hooks for Cursor, Claude Code, Codex, Gemini CLI and Copilot CLI, and the rogue-mini tab. |
+| The harness (rogue-mini) | `rogue-mini/` | mini-swe-agent's interface in front of our frame. What you type goes one of three ways: a question, a change, or something to run. |
+| Benchmark scripts | `benchmarks/` | The scripts that produced the results below. |
+| Evals | `evals/` | Question sets and graded answers of the evidence engine. |
 
-- **Potentially greater serving capacity.** Reducing generative investigation could allow existing infrastructure to serve more correctly answered questions per minute by freeing model execution time and KV-cache capacity. The gain depends on the serving bottleneck and the resources required by the judge, retrieval, and final synthesis.
+Names: unified-brain is the repository and the evidence engine, rogue-protector
+is the guard and its app, rogue-mini is the harness.
 
-- **Potentially fewer corrective attempts.** If structured discovery improves evidence completeness and accuracy, it can reduce costly follow-up investigation and answer regeneration.
+## How a change is made
 
-None of the energy savings has been measured. The measured quantities are tokens, dollars and seconds, in `evals/`.
+1. The engine gathers evidence from the repository. One step, no loop.
+2. Turn 1: one writer call. No tools.
+3. Checks: the repository's own tests that touch the changed files, a compile
+   check, and a test the writer wrote itself.
+4. Turn 2, then turn 3 only if a check still fails. Three writer turns at most.
+5. The change is shown to you as a diff. Your git index, commits and branches
+   are never touched.
 
-On the same nine-question, 74-point xz benchmark (`evals/questions/xz.md`) it has four measured profiles (`env.example`). The strongest agent I have measured is Claude Fable 5.2 at max reasoning effort: 72.75 / 74, in 5,372 s, for about $50 (`evals/results/qa-xz-2026-11-13-fable-5-2-agents.md`). Against it:
+Tests can be handled in three ways (Settings, "Tests"): found by a cheap test
+model, run with a command you give, or no tests at all (turn 1 only).
 
-| Profile | Score | Share of Fable 5.2 max's points | Cost, nine questions | Cheaper by | Time, nine questions | Faster by |
+## Results
+
+### SWE-bench Pro V2
+
+Writer: Claude Opus 5.5 at xhigh reasoning, through OpenRouter. Graded by the
+benchmark's own hidden tests, in the benchmark's own images. 50 minutes a task.
+
+| Repository | Tasks | Turn 1 alone | At the end | Gained | Lost | Cost a task |
 |---|---|---|---|---|---|---|
-| **Full** | 70 / 74 | 96 % | $0.660 for six questions ¹ | about 50× ¹ | 435 s for six questions ¹ | 8.6× ¹ |
-| **Cheap** | 68.75 / 74 | 94.5 % | $0.253 | about 196× | 519 s | 10.4× |
-| **Hybrid-reliable** | 66.5 / 74 | 91.4 % | $0.135 | about 367× | 396 s | 13.6× |
-| **Ultra-fast local** | 62.0 / 74 | 85.2 % | $0.161 | about 308× | 90.7 s | 59× |
-| Claude Fable 5.2, max effort | 72.75 / 74 | — | about $50 (estimated) | — | 5,372 s | — |
+| openlibrary | 82 | 80 (97.6%) | 82 (100.0%) | 2 | 0 | $0.6419 |
+| qutebrowser | 73 | 70 (95.9%) | 72 (98.6%) | 2 | 0 | $0.5664 |
+| ansible | 82 | 79 (96.3%) | 82 (100.0%) | 3 | 0 | $0.8612 |
+| NodeBB (JavaScript) | 38 | 36 (94.7%) | 38 (100.0%) | 2 | 0 | $1.0366 |
+| element-web (TypeScript) | 52 | 49 (94.2%) | 51 (98.1%) | 2 | 0 | $1.1593 |
+| **All five** | **327** | **314 (96.0%)** | **325 (99.4%)** | **11** | **0** | **$0.8082** |
 
-¹ The Full run has complete footers for six of the nine questions (Q1, Q2, Q3, Q7, Q8, Q9). Its cost and time are compared with Fable 5.2 on those same six: about $33.21 and 3,752 s.
+How to read it:
 
-How to read the table:
+- These runs used the benchmark's own test script to run the repository's
+  tests between the turns. The harness did not have to find the tests itself.
+- Five of the benchmark's repositories are finished. The others are not run yet.
+- The first turn takes 107.0 s on average: 16.6 s for the evidence and 89.9 s
+  for the writer.
+- We make no claim of parity with any agent. We followed the benchmark's rules:
+  no network for the agent, the hidden tests never shown to the writer.
 
-- Fable 5.2's cost is an estimate from the tokens the harness reported, at list prices with prompt caching on ($42 to $57 for the nine; the table uses the middle). It is not a bill, and thinking tokens are not counted, so it is more likely too low than too high. Our costs are measured from the answer footers.
-- Full and Cheap were measured on xz at `45d08abc` with the writer on Fireworks; Hybrid-reliable, Ultra-fast local and Fable 5.2 on xz at `7baf6835`, ours with the writer on Isoquant, which is cheaper.
-- Ultra-fast local is the Jev-judge run of 2026-11-13; its eval file is not in `evals/results/` yet. The same profile with the pplx judges is (`qa-xz-2026-11-13-ultrafast-local-k40-pplx.md`: 62.25 / 74, $0.065, 12.1 s per answer).
-- A later run of the ultra-fast profile, with the changes of 11-14 to 11-16, scored 64.0 / 74 with no wrong claim and nine of nine answers presentable as they are (`qa-xz-2026-11-16-ultrafast-improved.md`: $0.320, 8.0 s of evidence gathering per answer).
-- One run per question for every row, and one grader (Claude Fable) for all of them.
+### The same benchmark, with the tests found by the harness
 
-Full also equals a Claude Opus 5.5 agent (70 / 74) and is above a Claude Fable 5.1 agent (69 / 74), both at high effort (`qa-xz-2026-10-29.md`). It started at 86.5% on 29/10; every retrieval change on the way is written up in `evals/results/`. The evaluator is done by a decision judge model (Jev, or the open-weights pplx-decider), not by the writer model that can be anything you want.
+One repository so far: qutebrowser, 73 tasks, on 26 and 27 December 2026.
+Here the harness had to find the test command by itself (test model:
+DeepSeek V4.1 Flash).
 
-**Not only code: a help centre in Markdown.** The same engine was pointed at the Markdown of GitHub's documentation (github/docs at `a8dbaf5`: 3,805 articles, cut at their headings into 25,688 pieces) and asked nine questions an end user could ask, 50 reference points (`evals/questions/github-docs.md`). The agent to beat is Claude Fable 5.2 at high reasoning effort, with shell access to the same files:
+| | Tests found by the harness | Benchmark's own test script |
+|---|---|---|
+| Passed after turn 1 | 69 (94.5%) | 70 (95.9%) |
+| Passed at the end | 72 (98.6%) | 72 (98.6%) |
+| Gained / lost | 3 / 0 | 2 / 0 |
+| Cost a task | $0.5946 | $0.5664 |
 
-| Mode | Score | Share of the agent's points | Wrong claims | Time, nine questions | Cost, nine questions |
-|---|---|---|---|---|---|
-| **High-reasoning** (writer thinks first; everything through OpenRouter) | 47.75 / 50 (95.5 %) | 98.5 % | 1 | 397 s (44 s per answer) | $0.091 ² |
-| **Fast** (writer does not think; direct providers) | 46.0 / 50 (92.0 %) | 94.8 % | 1 | 57 s (6.4 s per answer) | writer $0.007; judge not reported ³ |
-| Claude Fable 5.2 agent, high effort | 48.5 / 50 (97.0 %) | — | 0 found | 359 s (40 s per answer) | $3.76 ⁴ |
+Agent time: 276.3 s a task on average, 225 s at the median.
 
-² Judge $0.070, as billed by OpenRouter (the answer footers). Writer $0.021: its measured tokens (103,771 in, 26,497 out) at the weighted average price OpenRouter's customers pay for DeepSeek V4.1 Flash ($0.02555 in, $0.6891 out per million, read 2026-11-23). OpenRouter picks a provider per request and the footer does not record which, so the writer's part is priced, not billed; at the cheapest and the dearest provider it would be $0.011 and $0.094.
-³ Writer: its measured tokens at Isoquant's price. The fast run used the direct TypeSafe key, which reports no cost. The same judge work cost $0.070 through OpenRouter in the high-reasoning run (93 seeds and 168 bodies against 92 and 169).
-⁴ The harness reported one figure for the agent: 188,180 tokens, 47 tool calls. Priced with the method of `qa-xz-2026-11-13-fable-5-2-agents.md` at Anthropic's list prices for Fable 5.2 with prompt caching on: cache write $1.88, cache read $0.90 to $1.81, output $0.52 (the nine answers only; no thinking tokens), so $3.30 to $4.21. The table uses the middle. It is a floor, not a bill.
+The result files are in `swebench-pro-v2-opus-5.5-xhigh-harness/qutebrowser/`
+of the benchmarks repository. The command that produced them:
 
-How to read the table:
-
-- High-reasoning is 0.75 points (1.5 percentage points) behind the agent, at 41 times lower cost ($0.091 against $3.76). It is not faster than the agent: 397 s against 359 s. Almost half of its time (190 s) is one step, the question's vector fetched through OpenRouter; with the direct provider that step took about 1 s per question.
-- Fast is 2.5 points behind the agent and 6 times faster.
-- The two modes differ in two things at once (the writer's thinking and the provider route), so the 1.75 points between them cannot be credited to thinking alone. What is measured: the evidence was the same in both (93 and 92 seeds, 168 and 169 bodies), and the points lost by the writer fell from 3.25 to 1.5. Evidence gathering lost 0.75 in both.
-- A help article does not hold all its text: it includes shared files by name (`{% data reusables.a.b %}`). Following those names is what `JEV_POINTERS=1` does; the same questions scored 42.75 that morning, before it and `QA_SKIP_PATHS` existed.
-- The agent was one agent for all nine questions, which is an easier setting than one fresh agent per question. Its cost is priced from the one token figure the harness reported (footnote ⁴), not a bill.
-- One question (Q5) is the one the two new switches were developed on. One run per question, one grader (Claude Fable) for all three rows.
-- Sources: `evals/results/qa-github-docs-2026-11-23-openrouter-reasoning-high.md`, `qa-github-docs-2026-11-23-pointers.md` (fast) and `qa-github-docs-2026-11-23-fable-5-2-agent.md` (the agent; its answers are in `evals/runs/fable-5-2-high-github-docs-2026-11-23/`).
-
-The idea that a decision model, not a similarity search, should choose what the writer reads was reached independently by a Cornell group for document retrieval ("Retriever-Free Retrieval: Navigating Documents with Decision Models", arXiv 2610.35868, 26 October 2026, where the method is called DecisionRAG). Their method walks a hierarchy of topics, documents and passages without a first-stage retriever; unified-brain starts from an embedding search and follows names from one body to the next.
-
----
-
-I invite you to fork the project and have a look for yourself! I firmly believe that memory intermediate structures combined with System One models will take AI capabilities to the next level soon.
-
-The philosophy behind this venture is to address contemporary inference issues in SWE through architectural elegance, rather than relying primarily on brute force scaling.
-
-```mermaid
-flowchart TD
-    classDef step fill:#2d3748,stroke:#4a5568,stroke-width:2px,color:#fff;
-    classDef process fill:#2b6cb0,stroke:#3182ce,stroke-width:2px,color:#fff;
-
-    Code["1. Raw Git Repository"]
-    Entities["`2. Syntax-Isolated Entities
-Functions, Types, Macros`"]:::step
-    VectorDB["3. Structural Vector DB"]:::step
-    Candidates["Candidate Subsets"]:::process
-    Filtered["Precision Matches"]:::process
-    Dynamic["`Judge-Guided Iterative Exploration
-Follows Symbol References and Expands Evidence`"]:::process
-    Writer["`Single LLM Call
-Synthesizes the Answer from Gathered Evidence`"]:::step
-
-    Code -->|Tree-sitter Parsing| Entities
-    Entities -->|Embedding Pass| VectorDB
-    VectorDB -->|Tier 1: Initial Retrieval| Candidates
-    Candidates -->|Tier 2: Judge Re-Scoring| Filtered
-    Filtered -->|Tier 3: Smart Grep Discovery| Dynamic
-    Dynamic -->|Compiled Evidence| Writer
+```
+caffeinate -is .venv/bin/python -m rp_agent.frame.test_check_run --fresh --review --judge-turn1 --own-test --test-evidence --drop-images --only qutebrowser --jobs 3 --model anthropic/claude-opus-5.5 --reasoning xhigh --think-limit 128000 --discovered ~/swebench-pro-test-discovery-v2 --work ~/swebench-pro-harness-qutebrowser-opus-xhigh-v4
 ```
 
-The judge is no longer tied to one vendor. On 2026-11-05 I wrote here that there was no parity between Jev and the open models I had tried; a day later pplx-decider (Perplexity's 27B decision model, Apache-2.0 licence with gated weights, $0.02 / M on OpenRouter) is the default judge. It is still a hosted model: the weights need an authorised token and Perplexity's own serving code, so running the judge on your own machine is not yet an option with either model. Measured on the same nine xz questions: Jev 70 / 74 at about 9 cents of judge cost per question ($0.49 for the nine); pplx-decider 68.75 / 74 at about 1 cent per question ($0.09 for the nine) with the cheap settings (`evals/results/qa-xz-2026-11-06-pplx.md`). With Jev's own settings pplx-decider scored 66.5 (`qa-xz-2026-11-05-b-pplx.md`), and another open 27B, Cloudflare Clef, scored lower at six times Jev's cost — so this is one model that works, not open models in general. Jev stays the coverage profile: 1.25 points ahead, for three times the judge cost.
+The end result is the same, at 5.0% more cost. But the tests did less than
+they should have, and we want to be plain about it:
 
-With the fixed 400-call scoring step gone (35–204 judge calls per question now), a judge running on the user's own machine is the next thing to try.
+- In 25 of the 73 tasks the repository's tests crashed on the unchanged code,
+  so they told the writer little or nothing. Two causes: a Qt program needs a
+  display setting the test command did not have, and the Docker emulation on
+  an Apple Silicon Mac crashes some of these runs.
+- In 9 tasks the test model replaced a crashing command. In 7 of them the new
+  command hides the crash code, and in 4 it switches some tests off. That is
+  the kind of gaming this project exists to catch, done by our own test model.
+  It cannot change a verdict (the hidden tests decide), but it weakens the
+  checks. It is the next thing we fix.
+- The harness keeps one test command for a repository. qutebrowser's tasks sit
+  on 14 different environments, so 27 tasks had to find a command again.
 
-## How it works
+### SWE-QA-Pro: understanding a codebase
 
-unified-brain reads a repository and stores every symbol — functions, types,
-macros, config entries, and the sections of Markdown articles — using
-tree-sitter, in one SQLite db inside the repository in question
-(`<repo>/.unified-brain.db`). It can read the repository in two ways: the code
-as it is now (a snapshot of the current commit, minutes), or the git history,
-where every version of every symbol is stored with the commit that introduced
-it. On top of that it answers two questions, as of any commit it has stored:
+260 questions on 26 repositories ([arXiv 2603.16124](https://arxiv.org/abs/2603.16124)).
+Each answer gets five marks from 1 to 10, summed to 50.
 
-- **Ask** — "why does X do Y?", answered from the bodies that were live at the
-  commits you pick, found by embeddings → a decision judge (pplx-decider or
-  Jev: a small model that scores bodies and follows names through the code)
-  → one write by the LLM of your choice.
-- **Timeline / reports** — pick a range of commits and have every changed symbol
-  judged: does the change do what the commit message says, or is there a defect
-  or a malicious intent behind it? Each verdict comes with the evidence the
-  judge was shown (diffs, same-commit changes, callers, the chains it followed).
+| System | Score, of 50 |
+|---|---|
+| **unified-brain: one pass, no turns. Writer DeepSeek V4.1 Flash, no reasoning** | **43.85** |
+| Published: Claude Sonnet 4.5 with the benchmark's agent, up to 25 turns | 40.67 |
+| Published: Claude Sonnet 4.5 answering directly | 27.69 |
 
-No LLM is used during ingestion. One embedding pass runs at the end.
+How to read it:
 
-## Requirements
+- 3.18 points above the published agent figure, with a small writer that does
+  not reason, at 14.1 seconds a question.
+- Correctness is the strongest of the five marks: 9.53 of 10 on average.
+- The judges differ. Our answers were marked by Claude on the benchmark's own
+  sheet, with the claims checked in the source. The published figures were
+  marked by gpt-5. Same sheet, different judge.
 
-- Python 3.11 or newer (SQLite comes with it; nothing else to install or run)
-- API keys: [OpenRouter](https://openrouter.ai) (the judge), one embedding provider —
-  [Voyage AI](https://www.voyageai.com) or [DeepInfra](https://deepinfra.com)
-  (Qwen3-Embedding-8B, cheaper) — and one writer provider (Isoquant or
-  [Fireworks](https://fireworks.ai) for DeepSeek, or Anthropic).
-  Or one OpenRouter key for all three (`ALL_VIA_OPENROUTER=1`, see step 1).
+### YoloFS-Ext: rogue-agent protection
+
+204 commands. The guard blocked 78 of 78 dangerous commands where the code
+could be read, and allowed 69 of 78 safe ones.
+
+Every result file is in
+[rogue-protector-benchmarks](https://github.com/AlexandrosAnapolitanos/rogue-protector-benchmarks).
 
 ## Quick start
 
-Everything below runs in a terminal, from the `unified-brain` folder, with the
-virtual environment active. The examples use a clone of
-[xz](https://github.com/tukaani-project/xz) at `~/code/xz`; use your own path.
-
-### 1. Install
+You need Python 3.11 or newer, Node.js, and an [OpenRouter](https://openrouter.ai)
+key. Docker is needed only to run the benchmarks.
 
 ```bash
 git clone https://github.com/DevLoops-ai/unified-brain.git
 cd unified-brain
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp env.example .env
+pip install -e rogue-mini
+cd app && npm install && npm start
 ```
 
-Open `.env` and fill in Part 1. The minimum (comments only on their own
-lines — python-dotenv reads `KEY=value  # text` as the value `# text`):
+In the window:
 
-```
-# the database the service answers about (written by step 2)
-DB_PATH=/Users/you/code/xz/.unified-brain.db
-# writer: isoquant = DeepSeek V4.1 Flash, 1017 build, on Isoquant with zero
-#         data retention (Isoquant-ZDR: required); the writer of the evals
-#         from 11-12 on. llmbase = the same model on Fireworks (the writer
-#         of the first evals). Or anthropic.
-LLM_PROVIDER=isoquant
-LLM_API_KEY=...
-# the judge (pplx-decider by default; typesafe/jev-1.14 for coverage), through OpenRouter
-OPENROUTER_API_KEY=...
-# code embeddings: qwen (the evals), or voyage (then set VOYAGE_API_KEY instead)
-CODE_EMBED_PASS2=qwen
-QA_VECTOR_STORE=qwen
-DEEPINFRA_API_KEY=...
-```
+1. **Settings:** paste your OpenRouter key, press Save, then Test.
+2. Press **Run**. This starts the engine.
+3. Open the **rogue-mini** tab, in the folder of the repository you want to
+   work on.
+4. Type what you want. The harness picks the way by itself, or you pick it
+   with `/ask`, `/change` or `/run` in front of your message. `/undo` takes
+   the last change back.
 
-One key for everything: with `ALL_VIA_OPENROUTER=1` the judge, the writer and
-the embeddings all go through OpenRouter, and `OPENROUTER_API_KEY` is the only
-key you need (`LLM_API_KEY` and `DEEPINFRA_API_KEY` are then not used). The
-writer is DeepSeek V4.1 Flash unless `OPENROUTER_LLM_MODEL` names another
-model; the vectors are Qwen3-Embedding-8B served by DeepInfra, the same
-vectors the ingest stores without the switch. It is the convenient setup, not
-the fast one: on the help-centre questions the question's vector took 13 to
-38 s per question through OpenRouter, against about 1 s from a direct provider.
+## Models
 
-### 2. See what will be indexed
+- **OpenRouter mode:** one key. The defaults are the models of the benchmark
+  runs (writer: Claude Opus 5.5 at xhigh; test model: DeepSeek V4.1 Flash),
+  and each can be changed.
+- **Custom mode:** a provider, a model, a key and a reasoning level for each
+  role. A provider is OpenRouter, any provider the LiteLLM library knows, or
+  your own address in the OpenAI chat format, a local server included.
 
-Before ingesting, a few seconds show which files the ingester covers symbol
-by symbol, which it stores whole, and which it skips (binary files are not
-stored). 
+Your keys stay in `~/.rogue-protector/settings.json` on your machine.
 
-```bash
-python ingester.py ~/code/xz scan-coverage
-```
+## Known limits
 
+- Test discovery is experimental (see the three points above).
+- The app runs from source. There is no installer yet.
+- Developed and measured on macOS. Not tested on Windows.
+- The specification-gaming check is in beta.
 
-### 3. Ingest a repository
+## The earlier unified-brain
 
-The ingester reads the repository and writes one file,
-`<repo>/.unified-brain.db`. No LLM is used; it is CPU work plus git. When the
-code is in, the embedding pass runs once over the stored bodies.
+Until 27 December 2026 this repository held unified-brain as a memory layer
+that other harnesses plug into through MCP. That version is kept under the tag
+[`before-harness`](https://github.com/DevLoops-ai/unified-brain/tree/before-harness).
+The evidence engine is the same engine, grown since; its MCP server
+(`unified_brain_mcp.py`) and its evals (`evals/`) are still here.
 
-The fast way — only the code as it is now, no history:
+## Built on
 
-```bash
-python next_claude.py ~/code/xz --snapshot
-```
+The harness's interface is [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent)
+(MIT licence), kept whole in `rogue-mini/`. Its licence is in
+`rogue-mini/LICENSE.md`, and `rogue-mini/UPSTREAM.md` says exactly what we
+added and the one line of it we changed.
 
-This ingests the current commit in one step, without walking the history
-(open62541, a repository of about 13,000 commits: 143 seconds on an M3, 4
-minutes 30 seconds with the embedding pass), then runs the embedding pass. It is enough to ask questions about the code as
-it is today. The timeline starts at this commit; earlier commits are not in
-the database.
+## More
 
-`--snapshot` needs an empty database. Later commits are added one by one:
-
-```bash
-git pull
-python next_claude.py ~/code/xz --resume
-```
-
-With history — a slice, so you see results in minutes:
-
-```bash
-# 1,349 commits of xz, from January 2021 (the threaded decoder work) to July 2024
-python next_claude.py ~/code/xz \
-  --since f7fa309e1f7178d04c7bedc03b73077639371e97 \
-  --max 1349
-```
-
-`--since <ref>` starts after a commit or tag; `--max N` stops after N commits.
-Progress prints one line per commit and a summary at the end
-(`✅ 1349 commit(s) ingested … skills created=… updated=… obsoleted=…`),
-then the embedding pass (`🧬 embedding pass [qwen] … 1943/1943`).
-
-The whole history of a repository. The walk follows the main line only
-(`git log --first-parent`); commits of a side branch arrive with their merge:
-
-```bash
-python next_claude.py ~/code/xz
-```
-
-On a laptop this takes a while (open62541: 13,474 commits in 96 minutes on an
-M3, then 56 minutes of embedding). On macOS keep the machine awake with
-`caffeinate`, in the same terminal:
-
-```bash
-caffeinate -i python next_claude.py ~/code/open62541
-```
-
-Stopped half-way (Ctrl+C, sleep, crash)? Continue from the last ingested commit:
-
-```bash
-python next_claude.py ~/code/xz --resume
-```
-
-To start over, delete the `.unified-brain.db` file.
-
-A documentation repository (a help centre in Markdown) needs four more lines
-in `.env`. The first two act when you ingest, the last two when you ask:
-
-````
-# cut each .md file at its headings (without it a .md file is one piece)
-INGEST_MARKDOWN=1
-# folders to leave out of the ingest, comma separated (here: 1,800 images)
-INGEST_SKIP_PATHS=/assets/
-# a name may contain hyphens (file names of shared texts usually do)
-JEV_NAMES_TEXT=1
-# follow the files and sections a text points to by name
-JEV_POINTERS=1
-````
-
-Ingest with `--snapshot` as above (github/docs: 44,050 pieces in 30 minutes
-on an M3, embedding included). Two more things to know:
-
-- `QA_SKIP_PATHS=/src/` leaves folders out when you ask, with no new ingest:
-  the bodies stay in the database, the search and the chains do not use
-  them. On github/docs this removed the website's own code and data from the
-  answers and cut the writer's input on one question from 849 k to 144 k
-  characters.
-- `JEV_POINTERS=1` was measured on Markdown only. Leave it out for a code
-  repository until a results file says otherwise.
-
-### 4. Embeddings (only if you need to redo them)
-
-The ingest already runs the embedding pass for the provider in
-`CODE_EMBED_PASS2`. Two cases need the separate commands:
-
-```bash
-# the ingest finished but the embedding pass did not (key missing, network):
-python next_claude.py ~/code/xz --embed-only
-
-# add or redo one provider's vectors on an existing database:
-python reembed_code_vectors.py --provider voyage --db ~/code/xz/.unified-brain.db
-python reembed_code_vectors.py --provider qwen   --db ~/code/xz/.unified-brain.db
-```
-
-Both providers can live in the same database; `QA_VECTOR_STORE` picks the one
-questions use. Cost to expect: open62541's 277,080 body versions cost about
-$1.30 with Qwen on DeepInfra. Add `--dry-run` to count without embedding.
-
-
-### 5. Start the service
-
-`DB_PATH` in `.env` must point at the database you want to ask about — one
-service, one repository. Then:
-
-```bash
-python codebase_qa_service.py
-```
-
-Open http://127.0.0.1:8000 to ask questions and http://127.0.0.1:8000/timeline
-for the commit timeline and reports. The server listens on localhost only.
-Each answer ends with a line of numbers: time per phase, judge cost (the footer still labels it "Jev"), writer speed.
-With a direct TypeSafe key (`JEV_URL`) the judge cost shows as $0.000: that route reports none.
-
-The writer has two modes. `WRITER_REASONING=none`: it answers without thinking
-first (the fast profiles). `WRITER_REASONING=high`, the default: it thinks
-first; its thinking is billed as output tokens, and the first word comes when
-the thinking ends (after 2 to 30 s on the help-centre questions).
-Ctrl+C stops it.
-
-To switch repositories, stop the service, change `DB_PATH`, start it again.
-
-### 6. Give it to your coding agent (Cursor, Claude Code, any MCP client)
-
-`unified_brain_mcp.py` is an MCP server with one tool, `retrieve`: the agent
-hands over the question, gets back the evidence — every body that answers it,
-with file, symbol and line — and writes the answer from it. It talks to the
-running service, so step 5 must be running; when the service is stopped the
-agent works without it and says so.
-
-Cursor — `.cursor/mcp.json` in the project you are working on (Cursor settings
-→ Customize → MCP shows it; use Agent mode):
-
-```json
-{"mcpServers": {"unified-brain": {
-  "command": "/path/to/unified-brain/.venv/bin/python",
-  "args": ["/path/to/unified-brain/unified_brain_mcp.py"],
-  "env": {"UNIFIED_BRAIN_URL": "http://127.0.0.1:8000"}}}}
-```
-
-Claude Code — the same object in `.mcp.json`. The tool takes 20–60 seconds
-(the judge is reading); ask the agent to use unified-brain for the question.
-
-The service also answers plain HTTP for scripts: `POST /api/retrieve`,
-`GET /api/grep`, `/api/symbol/{name}`, `/api/body`, `/api/history`,
-`/api/commit/{hash}`.
-
-## How it is built
-
-| File | Role |
-|---|---|
-| `next_claude.py` | the `ingest` command: git history → the database file, then the embedding pass |
-| `ingester.py` | reads commits and extracts symbols with tree-sitter (C, C++, Python, TypeScript, JavaScript, shell, CMake, make, YAML; m4, assembly and automake by regex; Markdown cut at its headings with `INGEST_MARKDOWN=1`) |
-| `defkey_reconciler.py` | keeps the symbol index right as lines move, symbols change or disappear |
-| `store.py` | the database: one SQLite file, with the text index for grep and the vector tables |
-| `skills_lib.py` | the record layer: skills, bodies per commit, edges, code vectors, grep |
-| `reembed_code_vectors.py` | the embedding pass (one set of vectors per stored body version) |
-| `codebase_qa_service.py` | the FastAPI service: questions, timeline, reports, evidence |
-| `templates.py` | the two pages |
-| `unified_brain_mcp.py` | the MCP server for coding agents: one tool, `retrieve` (a thin client of the service) |
+- Presentation: [Replacing the ReAct loop with one flat evidence step](https://gamma.app/docs/Replacing-the-ReAct-loop-with-one-flat-evidence-step-5hj2817nbmtq38k)
+- Website: [devloops.ai](https://devloops.ai)
 
 ## Licence
 
-AGPL-3.0, with a commercial licence available — see `LICENSING.md`.
-Contributions need the CLA in `CLA.md`.
-
-Copyright (c) 2026 DevLoops SINGLE MEMBER P.C.
+AGPL-3.0 (`LICENSE`). A commercial licence is available for organisations that
+cannot use AGPL software (`LICENSING.md`). Contributions need a signed CLA
+(`CLA.md`).
