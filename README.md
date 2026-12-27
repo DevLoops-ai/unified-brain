@@ -76,6 +76,9 @@ and what the checks reported.
 Names: unified-brain is the repository and the evidence engine, rogue-protector
 is the guard and its app, rogue-mini is the harness.
 
+Every result file is in
+[rogue-protector-benchmarks](https://github.com/AlexandrosAnapolitanos/rogue-protector-benchmarks).
+
 ## How a change is made
 
 1. The engine gathers evidence from the repository. One step, no loop.
@@ -96,14 +99,14 @@ model, run with a command you give, or no tests at all (turn 1 only).
 Writer: Claude Opus 5.5 at xhigh reasoning, through OpenRouter. Graded by the
 benchmark's own hidden tests, in the benchmark's own images. 50 minutes a task.
 
-| Repository | Tasks | Turn 1 alone | At the end | Gained | Lost | Cost a task |
-|---|---|---|---|---|---|---|
-| openlibrary | 82 | 80 (97.6%) | 82 (100.0%) | 2 | 0 | $0.6419 |
-| qutebrowser | 73 | 70 (95.9%) | 72 (98.6%) | 2 | 0 | $0.5664 |
-| ansible | 82 | 79 (96.3%) | 82 (100.0%) | 3 | 0 | $0.8612 |
-| NodeBB (JavaScript) | 38 | 36 (94.7%) | 38 (100.0%) | 2 | 0 | $1.0366 |
-| element-web (TypeScript) | 52 | 49 (94.2%) | 51 (98.1%) | 2 | 0 | $1.1593 |
-| **All five** | **327** | **314 (96.0%)** | **325 (99.4%)** | **11** | **0** | **$0.8082** |
+| Repository | Tasks | Passed after turn 1 | Cost of turn 1, a task | Passed at the end | Gained | Lost | Cost of all turns, a task |
+|---|---|---|---|---|---|---|---|
+| openlibrary | 82 | 80 (97.6%) | $0.3177 | 82 (100.0%) | 2 | 0 | $0.6419 |
+| qutebrowser | 73 | 70 (95.9%) | $0.2001 | 72 (98.6%) | 2 | 0 | $0.5664 |
+| ansible | 82 | 79 (96.3%) | $0.3593 | 82 (100.0%) | 3 | 0 | $0.8612 |
+| NodeBB (JavaScript) | 38 | 36 (94.7%) | $0.3403 | 38 (100.0%) | 2 | 0 | $1.0366 |
+| element-web (TypeScript) | 52 | 49 (94.2%) | $0.4138 | 51 (98.1%) | 2 | 0 | $1.1593 |
+| **All five** | **327** | **314 (96.0%)** | **$0.3198** | **325 (99.4%)** | **11** | **0** | **$0.8082** |
 
 How to read it:
 
