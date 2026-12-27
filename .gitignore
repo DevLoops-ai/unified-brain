@@ -10,3 +10,5 @@ dump.rdb
 .DS_Store
 .idea/
 .vscode/
+.env.*
+node_modules/

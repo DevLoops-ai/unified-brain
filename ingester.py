@@ -387,6 +387,256 @@ def _ts_symbols(src, lang, lines, tree):
                 name_node = item.child_by_field_name('name')
                 if name_node is not None:
                     add(name_node.text.decode(), item, 'method')
+            elif item.type in ('public_field_definition', 'field_definition'):
+                # onClick = (ev) => {…}: a class member whose value is a
+                # function is a method written another way.
+                name_node = item.child_by_field_name('name') \
+                    or item.child_by_field_name('property')
+                value = item.child_by_field_name('value')
+                if name_node is not None and value is not None \
+                        and value.type in _TS_FN_VALUES:
+                    add(name_node.text.decode(), item, 'method')
+
+    def bare(node):
+        """The expression inside brackets and one-word operators:
+        (x) -> x, !x -> x, await x -> x."""
+        while node is not None and node.type in (
+                'parenthesized_expression', 'unary_expression',
+                'await_expression'):
+            inner = [c for c in node.named_children if c.type != 'comment']
+            node = inner[0] if len(inner) == 1 else None
+        return node
+
+    def dotted(node):
+        """a.b.c -> 'a.b.c' when the expression is only names joined by
+        dots (this.x counts). Anything else (a[b], a().b) -> None."""
+        if node is None:
+            return None
+        if node.type in ('identifier', 'this'):
+            return node.text.decode()
+        if node.type == 'member_expression':
+            head = dotted(node.child_by_field_name('object'))
+            prop = node.child_by_field_name('property')
+            if head is None or prop is None \
+                    or prop.type != 'property_identifier':
+                return None
+            return f'{head}.{prop.text.decode()}'
+        return None
+
+    def assigned(expr):
+        """assignment `left = value` -> (left, value); the value is taken
+        at the end of a chain (a = b = function…). Else (None, None)."""
+        if expr is None or expr.type != 'assignment_expression':
+            return None, None
+        left = expr.child_by_field_name('left')
+        value = bare(expr.child_by_field_name('right'))
+        while value is not None and value.type == 'assignment_expression':
+            value = bare(value.child_by_field_name('right'))
+        return left, value
+
+    def function_in(value):
+        """The function a value is: `function …`, `(…) => …`, or a call
+        that is given one, as in `wrap(async (req, res) => {…})`.
+        None when the value is something else."""
+        if value is None:
+            return None
+        if value.type in _TS_FN_VALUES:
+            return value
+        if value.type == 'call_expression':
+            args = value.child_by_field_name('arguments')
+            for a in (args.named_children if args is not None else []):
+                a = bare(a)
+                if a is not None and a.type in _TS_FN_VALUES:
+                    return a
+        return None
+
+    def statement_expr(stmt):
+        inner = [c for c in stmt.named_children if c.type != 'comment']
+        return bare(inner[0]) if len(inner) == 1 else None
+
+    def fills_parameter(fn):
+        """True for `function (Topics) { Topics.create = function … }`.
+        A function that attaches functions to its own parameter holds the
+        code of a module; it is not one unit."""
+        params = set()
+        plist = fn.child_by_field_name('parameters')
+        single = fn.child_by_field_name('parameter')
+        for p in ([single] if single is not None else
+                  (plist.named_children if plist is not None else [])):
+            if p.type != 'identifier':
+                p = p.child_by_field_name('pattern')
+            if p is not None and p.type == 'identifier':
+                params.add(p.text.decode())
+        body = fn.child_by_field_name('body')
+        if not params or body is None or body.type != 'statement_block':
+            return False
+        for st in body.children:
+            if st.type != 'expression_statement':
+                continue
+            left, value = assigned(statement_expr(st))
+            if left is None or left.type != 'member_expression' \
+                    or value is None or (value.type != 'class'
+                                         and function_in(value) is None):
+                continue
+            name = dotted(left)
+            if name is not None and name.split('.', 1)[0] in params:
+                return True
+        return False
+
+    def returns_own(fn):
+        """True for `function () { const Topic = {}; …; return Topic; }`
+        and for `function () { …; return { a: a, b: b }; }`: a function
+        that ends by handing out what it built holds the code of a
+        module (an AMD or UMD factory)."""
+        body = fn.child_by_field_name('body')
+        if body is None or body.type != 'statement_block':
+            return False
+        last = None
+        declared = set()
+        for st in body.named_children:
+            if st.type == 'comment':
+                continue
+            last = st
+            if st.type in ('function_declaration', 'class_declaration',
+                           'generator_function_declaration'):
+                n = st.child_by_field_name('name')
+                if n is not None:
+                    declared.add(n.text.decode())
+            elif st.type in ('lexical_declaration', 'variable_declaration'):
+                for c in st.children:
+                    if c.type == 'variable_declarator':
+                        n = c.child_by_field_name('name')
+                        if n is not None and n.type == 'identifier':
+                            declared.add(n.text.decode())
+        if last is None or last.type != 'return_statement':
+            return False
+        inner = [c for c in last.named_children if c.type != 'comment']
+        value = bare(inner[0]) if len(inner) == 1 else None
+        if value is None:
+            return False
+        return value.type == 'object' or (
+            value.type == 'identifier' and value.text.decode() in declared)
+
+    def own_lines(node):
+        """True when nothing else is written on the node's first and last
+        line. <module> keeps whole lines only, so a piece is cut out of a
+        wrapper only then: what shares a line with it would be in no piece."""
+        first = src[:node.start_byte].rsplit(b'\n', 1)[-1]
+        last = src[node.end_byte:].split(b'\n', 1)[0]
+        return not first.strip() and not last.strip(b' \t\r;,')
+
+    def object_members(prefix, obj):
+        """`{ load: function …, save() {…} }`: an object whose members are
+        functions is a module or a class written another way. Each
+        function member is cut out as a method, named <object>.<member>.
+        The other members stay in <module>, in order."""
+        for item in obj.children:
+            if item.type == 'method_definition':
+                key, value = item.child_by_field_name('name'), item
+            elif item.type == 'pair':
+                key = item.child_by_field_name('key')
+                value = bare(item.child_by_field_name('value'))
+            else:
+                continue
+            if key is None or key.type != 'property_identifier' \
+                    or value is None:
+                continue
+            name = f'{prefix}.{key.text.decode()}'
+            if value.type == 'object':
+                object_members(name, value)
+            elif not own_lines(item):
+                continue
+            elif value.type == 'class' or value is item \
+                    or value.type in _TS_FN_VALUES:
+                at = len(symbols)
+                add(name, item, 'class' if value.type == 'class' else 'method')
+                nxt = item.next_sibling
+                if nxt is not None and nxt.type == ',':
+                    # the comma that closes the member belongs to its line
+                    symbols[at]['code'] += ','
+                if value.type == 'class':
+                    class_methods(value)
+
+    def function_or_module(name, fn, node, wrapper):
+        if fills_parameter(fn):
+            module_body(fn)
+        elif own_lines(wrapper):
+            add(name, node, 'function', wrapper)
+
+    def module_body(fn):
+        """The body of a function that holds the code of a module (a
+        wrapper call, or a function that fills its parameter). Functions
+        and classes written in it are cut out, like at the top of a file.
+        Every other line of it stays in <module>, in order."""
+        body = fn.child_by_field_name('body')
+        if body is None or body.type != 'statement_block':
+            return
+        for st in body.children:
+            t = st.type
+            if not own_lines(st):
+                continue
+            if t in ('function_declaration', 'generator_function_declaration',
+                     'class_declaration', 'abstract_class_declaration'):
+                handle_decl(st, st)
+            elif t in ('lexical_declaration', 'variable_declaration'):
+                for c in st.children:
+                    if c.type != 'variable_declarator':
+                        continue
+                    n = c.child_by_field_name('name')
+                    v = c.child_by_field_name('value')
+                    v = bare(v)
+                    if n is None or n.type != 'identifier' or v is None:
+                        continue
+                    name = n.text.decode()
+                    if v.type in _TS_FN_VALUES:
+                        add(name, c, 'component' if jsx_capable
+                            and name[:1].isupper() else 'function', st)
+                    elif v.type == 'object':
+                        object_members(name, v)
+            elif t == 'expression_statement':
+                handle_statement(st, st)
+
+    def handle_statement(stmt, wrapper):
+        """A statement that is not a declaration.
+        `a.b = function …`  -> one function, named a.b
+        `a.b = class …`     -> one class, named a.b, and its methods
+        `a.b = wrap(function …)` -> the same, one function
+        `a.b = { … }`       -> the function members of the object
+        `(function () {…})()` and `define([...], function () {…})`
+                            -> a wrapper: the function's body is read
+                               as the code of a module (see module_body).
+                               A call is a wrapper only when its function
+                               fills its parameter or hands out what it
+                               built; any other callback is left whole."""
+        expr = statement_expr(stmt)
+        if expr is None:
+            return
+        if expr.type == 'assignment_expression':
+            left, value = assigned(expr)
+            name = dotted(left)
+            if name is None or value is None:
+                return
+            if value.type in _TS_FN_VALUES:
+                function_or_module(name, value, stmt, wrapper)
+            elif value.type == 'object':
+                object_members(name, value)
+            elif not own_lines(wrapper):
+                return
+            elif value.type == 'class':
+                add(name, stmt, 'class', wrapper)
+                class_methods(value)
+            elif function_in(value) is not None:
+                add(name, stmt, 'function', wrapper)
+        elif expr.type == 'call_expression':
+            callee = bare(expr.child_by_field_name('function'))
+            if callee is not None and callee.type in _TS_FN_VALUES:
+                module_body(callee)          # (function () {…})()
+            args = expr.child_by_field_name('arguments')
+            for a in (args.named_children if args is not None else []):
+                a = bare(a)
+                if a is not None and a.type in _TS_FN_VALUES \
+                        and (fills_parameter(a) or returns_own(a)):
+                    module_body(a)           # define([...], function () {…})
 
     def handle_decl(decl, wrapper):
         t = decl.type
@@ -430,6 +680,17 @@ def _ts_symbols(src, lang, lines, tree):
                         name = id_node.text.decode()
                         struct = 'constant' if name.isupper() else 'variable'
                         add(name, c, struct, wrapper)
+        elif t == 'expression_statement':
+            handle_statement(decl, wrapper)
+        elif wrapper.type == 'export_statement' and t in _TS_FN_VALUES:
+            # export default function (…) {…}: a function with no name
+            function_or_module('default', decl, decl, wrapper)
+        elif wrapper.type == 'export_statement' and t == 'class':
+            if own_lines(wrapper):
+                add('default', decl, 'class', wrapper)
+                class_methods(decl)
+        elif wrapper.type == 'export_statement' and t == 'object':
+            object_members('default', decl)
 
     def _ts_pattern_identifiers(pat, acc):
         """object/array pattern -> identifier nodes bound by it."""

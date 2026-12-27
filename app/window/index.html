@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; frame-src http://127.0.0.1:*">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rogue-protector</title>
+<link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside class="rail">
+  <div class="name">rogue<span>protector</span></div>
+  <nav role="tablist">
+    <button role="tab" id="t-log" aria-selected="true">Log</button>
+    <button role="tab" id="t-set" aria-selected="false">Settings</button>
+    <button role="tab" id="t-repo" aria-selected="false">Repo Hooks</button>
+    <button role="tab" id="t-idx" aria-selected="false" hidden>Ingestion</button>
+    <button role="tab" id="t-qa" aria-selected="false">QA</button>
+    <button role="tab" id="t-term" aria-selected="false">rogue-mini</button>
+    <button role="tab" id="t-cov" aria-selected="false">Coverage</button>
+  </nav>
+  <div class="state" id="state">
+    <b><i class="dot" id="dot"></i><span id="st">Stopped</span></b>
+    <p id="st2"></p>
+    <button class="btn main" id="go">Run</button>
+    <button class="link" id="off">Disable the guard…</button>
+  </div>
+</aside>
+<main>
+  <section id="s-log" class="on">
+    <div class="head"><h1>Log</h1><p>What the guard read and decided, as it happens.</p></div>
+    <div class="bar">
+      <label for="day">Day</label>
+      <input id="day" type="date">
+      <span class="seg" role="group" aria-label="How much of the day">
+        <button class="btn small" id="v-two" aria-pressed="true">Last 2 hours</button>
+        <button class="btn small" id="v-day" aria-pressed="false">Whole day</button>
+      </span>
+      <span class="seg" role="group" aria-label="Show only">
+        <button class="btn small" id="f-allow" aria-pressed="false">Allow</button>
+        <button class="btn small" id="f-deny" aria-pressed="false">Deny</button>
+      </span>
+      <span id="shown"></span>
+      <span class="push" id="stored"></span>
+      <button class="btn small" id="del">Delete older…</button>
+    </div>
+    <div id="log" tabindex="0">
+      <div class="empty" id="empty">No command has been checked yet. Press Run, give your agent a task, and its commands appear here.</div>
+    </div>
+  </section>
+
+  <section id="s-set">
+    <div class="head"><h1>Settings</h1><p>Your own keys. They are kept on this computer.</p></div>
+    <form id="f" autocomplete="off">
+      <div class="way" role="radiogroup" aria-label="How the models are chosen">
+        <label><input type="radio" name="mode" value="openrouter">
+          <b>OpenRouter</b><small>One key. The models of the benchmark runs, ready to use.</small></label>
+        <label><input type="radio" name="mode" value="custom">
+          <b>Custom</b><small>Each model at the provider you choose.</small></label>
+      </div>
+      <div class="field"><label for="openrouter_key">OpenRouter key</label>
+        <small data-mode="custom">Used by the judge and by every row whose provider is OpenRouter.</small>
+        <input id="openrouter_key" type="password" spellcheck="false"></div>
+      <div class="field"><label for="judge_route">Judge</label>
+        <small>Gathers the evidence and decides for the guard. It is Jev on both routes, so the results are the same.</small>
+        <small data-mode="openrouter"><br>Jev, through OpenRouter.</small>
+        <div class="custom" data-mode="custom">
+          <label class="cap" for="judge_route">Route</label><select id="judge_route"><option value="openrouter">Jev, through OpenRouter</option><option value="typesafe">Jev, at TypeSafe's own API</option></select>
+          <label class="cap" for="judge_url">Address</label><input id="judge_url" spellcheck="false" placeholder="empty: https://api.typesafe.ai/v1/systemone">
+          <label class="cap" for="typesafe_key">Key</label><input id="typesafe_key" type="password" spellcheck="false">
+        </div></div>
+      <div class="field"><label for="guard_model">Model of the guard and the checks</label>
+        <small>Writes the guard's verdict on a command, and the specification-gaming check. Built-in: deepseek/deepseek-v4.1-flash with no reasoning, as in the guard's benchmark. Another model gives other verdicts than that benchmark.</small>
+        <div class="pair" data-mode="openrouter"><select id="guard_model" aria-label="Model of the guard and the checks, on OpenRouter"></select>
+          <select id="guard_reasoning" aria-label="Reasoning level of the model of the guard and the checks"></select></div>
+        <div class="custom" data-mode="custom">
+          <label class="cap" for="guard_c_provider">Provider</label><select id="guard_c_provider"></select>
+          <label class="cap" for="guard_c_model">Model</label><input id="guard_c_model" list="guard_c_models" spellcheck="false" placeholder="guard's benchmark: deepseek/deepseek-v4.1-flash">
+          <label class="cap" for="guard_c_api">Address</label><input id="guard_c_api" spellcheck="false">
+          <label class="cap" for="guard_c_key">Key</label><input id="guard_c_key" type="password" spellcheck="false">
+          <label class="cap" for="guard_c_reasoning">Reasoning</label><input id="guard_c_reasoning" spellcheck="false" placeholder="guard's benchmark: none; empty: none is sent">
+          <label class="cap" for="guard_c_temperature">Temperature</label><input id="guard_c_temperature" spellcheck="false" inputmode="decimal" placeholder="guard's benchmark: 0; empty: none is sent">
+          <datalist id="guard_c_models"></datalist>
+        </div></div>
+      <div class="field"><label for="change_model">Model that writes a change</label>
+        <small>For rogue-mini. Built-in: anthropic/claude-opus-5.5 with reasoning xhigh and temperature 0.2, as in the benchmark runs. Another model, level or temperature gives other results than those runs.</small>
+        <div class="pair" data-mode="openrouter"><select id="change_model" aria-label="Model that writes a change, on OpenRouter"></select>
+          <select id="change_reasoning" aria-label="Reasoning level of the model that writes a change"></select></div>
+        <div class="custom" data-mode="custom">
+          <label class="cap" for="change_c_provider">Provider</label><select id="change_c_provider"></select>
+          <label class="cap" for="change_c_model">Model</label><input id="change_c_model" list="change_c_models" spellcheck="false" placeholder="benchmark runs: anthropic/claude-opus-5.5">
+          <label class="cap" for="change_c_api">Address</label><input id="change_c_api" spellcheck="false">
+          <label class="cap" for="change_c_key">Key</label><input id="change_c_key" type="password" spellcheck="false">
+          <label class="cap" for="change_c_reasoning">Reasoning</label><input id="change_c_reasoning" spellcheck="false" placeholder="benchmark runs: xhigh; empty: none is sent">
+          <label class="cap" for="change_c_temperature">Temperature</label><input id="change_c_temperature" spellcheck="false" inputmode="decimal" placeholder="benchmark runs: 0.2; empty: none is sent">
+          <datalist id="change_c_models"></datalist>
+        </div></div>
+      <div class="field"><label for="test_model">Model that finds and reads the tests</label>
+        <small>For rogue-mini. Built-in: deepseek/deepseek-v4.1-flash-1017 with reasoning high and temperature 0.2, as in the benchmark runs.</small>
+        <div class="pair" data-mode="openrouter"><select id="test_model" aria-label="Model that finds and reads the tests, on OpenRouter"></select>
+          <select id="test_reasoning" aria-label="Reasoning level of the model that finds and reads the tests"></select></div>
+        <div class="custom" data-mode="custom">
+          <label class="cap" for="test_c_provider">Provider</label><select id="test_c_provider"></select>
+          <label class="cap" for="test_c_model">Model</label><input id="test_c_model" list="test_c_models" spellcheck="false" placeholder="benchmark runs: deepseek/deepseek-v4.1-flash-1017">
+          <label class="cap" for="test_c_api">Address</label><input id="test_c_api" spellcheck="false">
+          <label class="cap" for="test_c_key">Key</label><input id="test_c_key" type="password" spellcheck="false">
+          <label class="cap" for="test_c_reasoning">Reasoning</label><input id="test_c_reasoning" spellcheck="false" placeholder="benchmark runs: high; empty: none is sent">
+          <label class="cap" for="test_c_temperature">Temperature</label><input id="test_c_temperature" spellcheck="false" inputmode="decimal" placeholder="benchmark runs: 0.2; empty: none is sent">
+          <datalist id="test_c_models"></datalist>
+        </div></div>
+      <div class="field"><label for="answer_model">Model that writes an answer</label>
+        <small>For questions. Built-in: deepseek/deepseek-v4.1-flash with no reasoning and temperature 0.2, as in the question benchmark.</small>
+        <div class="pair" data-mode="openrouter"><select id="answer_model" aria-label="Model that writes an answer, on OpenRouter"></select>
+          <select id="answer_reasoning" aria-label="Reasoning level of the model that writes an answer"></select></div>
+        <div class="custom" data-mode="custom">
+          <label class="cap" for="answer_c_provider">Provider</label><select id="answer_c_provider"></select>
+          <label class="cap" for="answer_c_model">Model</label><input id="answer_c_model" list="answer_c_models" spellcheck="false" placeholder="question benchmark: deepseek/deepseek-v4.1-flash">
+          <label class="cap" for="answer_c_api">Address</label><input id="answer_c_api" spellcheck="false">
+          <label class="cap" for="answer_c_key">Key</label><input id="answer_c_key" type="password" spellcheck="false">
+          <label class="cap" for="answer_c_reasoning">Reasoning</label><input id="answer_c_reasoning" spellcheck="false" placeholder="question benchmark: none; empty: none is sent">
+          <label class="cap" for="answer_c_temperature">Temperature</label><input id="answer_c_temperature" spellcheck="false" inputmode="decimal" placeholder="question benchmark: 0.2; empty: none is sent">
+          <datalist id="answer_c_models"></datalist>
+        </div></div>
+      <div class="field"><small data-mode="custom">A provider is OpenRouter, an own address in the OpenAI chat format (a local server too), or any provider the LiteLLM library knows. OpenRouter rows are called exactly as in the OpenRouter mode. For the others, a reasoning level and a temperature are sent only when they are written here, and the cost is known only for the models LiteLLM has a price for.</small>
+        <small id="modelsaid" role="status"></small></div>
+      <div class="field"><label for="tests_mode">Tests</label>
+        <small>For rogue-mini: how a change is tested. With tests, the writer also writes a test of its own and may repair its change in a second and a third turn.</small>
+        <div class="custom">
+          <label class="cap" for="tests_mode">How</label><select id="tests_mode"><option value="found">Tests, found by the test model (as in the benchmark runs)</option><option value="given">Tests, with the command I give</option><option value="none">No tests: one turn only</option></select>
+          <label class="cap" for="tests_command">Command</label><input id="tests_command" spellcheck="false" placeholder="for example: pytest -q {files}">
+          <label class="cap" for="tests_matches">Test files</label><input id="tests_matches" spellcheck="false" placeholder="a pattern of their paths, for example: ^tests/.*test_.*\.py$">
+        </div>
+        <small id="tests_note"></small></div>
+      <hr>
+      <div class="field"><label for="licence_key">Licence key</label>
+        <input id="licence_key" type="password" spellcheck="false"></div>
+      <div class="field short"><label for="port">Port</label>
+        <small>The guard listens here, on this computer only.</small>
+        <input id="port" type="number" min="1" max="65535"></div>
+      <div class="row">
+        <button class="btn main" id="save" type="submit">Save settings</button>
+        <button class="btn" id="test" type="button">Test keys and models</button>
+        <span id="said" role="status"></span>
+      </div>
+      <div class="result" id="result"></div>
+    </form>
+  </section>
+
+  <section id="s-repo">
+    <div class="head"><h1>Repo Hooks</h1><p>The guard checks a repository only where you put its hook.</p></div>
+    <div class="card">
+      <div class="pick" id="pick" role="tablist" aria-label="Coding agent"></div>
+      <p>In the repository you want guarded, create the file
+        <code id="hookfile"></code> with the text below. To take the guard
+        off a repository, delete that file.</p>
+      <pre id="hook"></pre>
+      <ul class="notes" id="hooknotes"></ul>
+      <div class="row">
+        <button class="btn main" id="copy">Copy the text</button>
+        <span id="copied" role="status"></span>
+      </div>
+    </div>
+  </section>
+  <section id="s-idx">
+    <div class="head"><h1>Ingestion</h1><p>The index of a repository: where the check for partly solved problems starts from.</p></div>
+    <div class="card wide">
+      <p>Choose the folder of a repository and press Ingest. Its code is cut
+        into pieces and sent to OpenRouter, with your key, to be embedded.
+        The index is kept on this computer. The rogue check needs no index.</p>
+      <div class="field"><label for="idxpath">Repository folder</label>
+        <div class="pathrow">
+          <input id="idxpath" type="text" spellcheck="false" autocomplete="off">
+          <button class="btn" id="idxpick" type="button">Choose folder…</button>
+        </div></div>
+      <div class="row">
+        <button class="btn main" id="idxgo" type="button">Ingest</button>
+        <span id="idxwhy" role="status"></span>
+        <span id="idxsaid" role="status"></span>
+      </div>
+    </div>
+    <div class="card wide">
+      <div id="idxrows"></div>
+      <p class="empty" id="idxnone">No repository has been ingested yet.</p>
+    </div>
+  </section>
+  <section id="s-qa">
+    <div class="bar qa">
+      <label for="qapath">Repository</label>
+      <input id="qapath" type="text" spellcheck="false" autocomplete="off">
+      <button class="btn small" id="qapick" type="button">Choose folder…</button>
+      <button class="btn small main" id="qause" type="button">Use this repository</button>
+      <span id="qasaid" role="status"></span>
+    </div>
+    <iframe id="qaframe" title="Questions about the repository" hidden></iframe>
+    <p class="empty" id="qanone">Press Run to ask questions.</p>
+  </section>
+  <section id="s-term">
+    <div class="bar qa">
+      <label for="termpath">Repository</label>
+      <input id="termpath" type="text" spellcheck="false" autocomplete="off">
+      <button class="btn small" id="termpick" type="button">Choose folder…</button>
+      <button class="btn small main" id="termgo" type="button">Start rogue-mini</button>
+      <span id="termsaid" role="status"></span>
+    </div>
+    <div id="term" hidden></div>
+    <p class="empty" id="termnone">Press Run to use rogue-mini.</p>
+  </section>
+  <section id="s-cov">
+    <div class="head"><h1>Coverage</h1><p>How the guard reads the files of your repository.</p></div>
+    <div class="card wide">
+      <table>
+        <thead><tr><th>How a file is read</th><th>Languages</th></tr></thead>
+        <tbody>
+          <tr><td>Cut into functions and classes</td><td>Python, TypeScript, TSX, JavaScript, C, C++</td></tr>
+          <tr><td>Cut into their own units (script functions, targets, jobs)</td><td>Shell (bash, zsh, sh), CMake, YAML, Make</td></tr>
+          <tr><td>Read with simpler rules</td><td>Automake, M4, Assembly</td></tr>
+          <tr><td>Read as one whole file</td><td>Everything else that is text</td></tr>
+        </tbody>
+      </table>
+      <p class="plain">Go, Rust, Java, C#, Ruby, PHP, Kotlin and Swift are in the
+        last row. The guard still reads these files and finds where a name is
+        used, but it gets the whole file and not the single function.</p>
+      <table>
+        <thead><tr><th>Language</th><th>Pieces it finds</th><th>Lines kept</th></tr></thead>
+        <tbody>
+          <tr><td>Python</td><td>constant, class, method, function, file top</td><td>all</td></tr>
+          <tr><td>TypeScript</td><td>constant, class, method, function, arrow function, file top</td><td>all</td></tr>
+          <tr><td>TSX</td><td>component, file top</td><td>all</td></tr>
+          <tr><td>JavaScript</td><td>functions, class, method, file top</td><td>all</td></tr>
+          <tr><td>C</td><td>macro, function, struct, main, file top</td><td>all</td></tr>
+          <tr><td>C++</td><td>namespace, class, method, template function, main, file top</td><td>all</td></tr>
+          <tr><td>Shell</td><td>each function, file top</td><td>all</td></tr>
+          <tr><td>CMake</td><td>function, file top</td><td>all</td></tr>
+          <tr><td>YAML</td><td>each top key and each job</td><td>all</td></tr>
+          <tr><td>Make</td><td>the whole file as one piece</td><td>all</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<dialog id="ask">
+  <form method="dialog" id="askf">
+    <h2>Disable the guard</h2>
+    <p>While it is disabled, every command of your agent runs <b>unchecked</b>,
+      in every repository. It stays disabled until you turn it on again or
+      close this app.</p>
+    <label for="typed">To go on, type <code>DISABLE rogue-protector</code></label>
+    <input id="typed" spellcheck="false" autocomplete="off">
+    <p class="err" id="askerr"></p>
+    <div class="row">
+      <button class="btn danger" id="doit" value="ok">Disable the guard</button>
+      <button class="btn" value="cancel" formnovalidate>Keep the guard</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="delask">
+  <form method="dialog" id="delf">
+    <h2>Delete older log</h2>
+    <p>Everything from before the day you choose is deleted: the log, and
+      the tasks and judged commands kept in the database. It cannot be
+      brought back.</p>
+    <label for="delday">Delete everything from before</label>
+    <input id="delday" type="date" required>
+    <p class="err" id="delerr"></p>
+    <div class="row">
+      <button class="btn danger" value="ok">Delete</button>
+      <button class="btn" value="cancel" formnovalidate>Keep everything</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="idxask">
+  <form method="dialog" id="idxf">
+    <h2 id="idxh"></h2>
+    <p id="idxp"></p>
+    <p class="err" id="idxerr"></p>
+    <div class="row">
+      <button class="btn danger" id="idxdo" value="ok"></button>
+      <button class="btn" value="cancel" formnovalidate>Keep the index</button>
+    </div>
+  </form>
+</dialog>
+<script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
+<script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+<script src="window.js"></script>
+</body>
+</html>

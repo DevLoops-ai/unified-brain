@@ -11,4 +11,5 @@ openai==2.14.0
 voyageai>=0.3.7
 python-dotenv==1.2.1
 tree-sitter-language-pack>=1.22.1
+semble==0.8.0
 mcp>=1.0

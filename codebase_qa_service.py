@@ -35,6 +35,9 @@ import threading
 import litellm
 
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '.env'))
+# rogue-protector: settings saved on the app's page (/app) come after .env
+import app_page
+app_page.load_settings()
 
 
 # Applied in order. Add a (pattern, replacement) line to extend coverage.
@@ -115,7 +118,11 @@ def _guard_line(skill: dict) -> str:
 #   OPENROUTER_API_KEY  Jev (evidence gathering)
 #   QA_VECTOR_STORE     voyage | qwen — the code-vector store that pre-filters for Jev
 #   VOYAGE_API_KEY / DEEPINFRA_API_KEY   key of that store
-DB_PATH = os.getenv("DB_PATH", os.path.join(os.getcwd(), store.DB_FILE_NAME))
+# rogue-protector: no database per repository. The task record and the log
+# of judged commands are kept in one small file in the user's home folder.
+DB_PATH = os.getenv("DB_PATH") or os.path.join(
+    os.path.expanduser("~"), ".rogue-protector", "guard.db")
+os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 
 _redis_text   = store.open(DB_PATH)
 _redis_binary = _redis_text.binary()
@@ -195,6 +202,113 @@ class LLMTarget:
     api_key:      str
     api_base:     str | None
     extra_params: dict          # forwarded into litellm.acompletion(**extra_params)
+    # Only for a model chosen in the app's Settings (see _role_target):
+    # {"level": its reasoning level, "temperature": the one written there}.
+    chosen: dict | None = None
+
+
+def _role_target(who: str) -> "LLMTarget | None":
+    """The model the app's Settings chose for one of the engine's two jobs:
+    "GUARD" (the guard and the checks) or "ANSWER" (the answer to a
+    question). None: Settings chose nothing, and the built-in model is used.
+
+    The settings page hands the choice over in the environment, as
+    ROLE_<who>_PROVIDER, _MODEL, _KEY, _API, _LEVEL and _TEMPERATURE:
+    - provider "openrouter": a model of OpenRouter, called as the built-in
+      one is (same address, same key). No model named: the built-in model,
+      so that only its reasoning level differs.
+    - provider "own": any address in the OpenAI chat format.
+    - any other provider: one that LiteLLM knows by that name (anthropic,
+      ollama, perplexity, …), called in that provider's own format."""
+    get = lambda part: (os.environ.get(f"ROLE_{who}_{part}") or "").strip()
+    provider, model = get("PROVIDER"), get("MODEL")
+    if not provider:
+        return None
+    level = os.environ.get(f"ROLE_{who}_LEVEL")      # None: the call's own
+    if provider == "openrouter":
+        key = os.getenv("OPENROUTER_API_KEY", "")
+        if not key:
+            raise MissingSecret("The OpenRouter key is not set (Settings).")
+        base = PROVIDER_DEFAULTS["openrouter"]
+        return LLMTarget(
+            "openrouter", f"openai/{model}" if model
+            else os.getenv("OPENROUTER_LLM_MODEL") or base["model"], key,
+            base["api_base"], base["extra_params"],
+            chosen={"level": level.strip() if level is not None else None,
+                    "named": bool(model)})
+    if not model:
+        raise ValueError(f"Settings name no model for the provider {provider}.")
+    if provider == "own":
+        name, key = f"openai/{model}", get("KEY") or "no-key"
+    else:
+        name = model if model.startswith(provider + "/") else f"{provider}/{model}"
+        key = get("KEY") or None
+    return LLMTarget(
+        "other", name, key, get("API") or None, {},
+        chosen={"level": (level or "").strip(), "named": True,
+                "temperature": os.environ.get(f"ROLE_{who}_TEMPERATURE")})
+
+
+def _level_params(target: "LLMTarget", usual: str) -> dict:
+    """The reasoning level of one call, as the calling library takes it.
+    `usual`: the call's own level ("high" or "none"), used when Settings
+    chose none for this model. A chosen level goes out as it is written;
+    "" or "not sent": no level is sent (a model with no reasoning levels)."""
+    level = (target.chosen or {}).get("level")
+    if level is None:
+        level = usual
+    if target.provider == "anthropic" or level in ("", "not sent"):
+        return {}
+    if target.provider == "other":
+        # A provider of the calling library: where the library knows how
+        # this model takes a level, it turns it into the provider's own
+        # form. Where it does not, the level goes out as it is written.
+        try:
+            import litellm
+            if "reasoning_effort" in (litellm.get_supported_openai_params(model=target.model) or []):
+                return {"reasoning_effort": level}
+        except Exception:
+            pass
+        return {"reasoning_effort": level,
+                "allowed_openai_params": ["reasoning_effort"]}
+    if level == "none":
+        return _no_think_params(target)
+    return {"reasoning_effort": level,
+            "allowed_openai_params": ["reasoning_effort"]}
+
+
+def _call_limits(target: "LLMTarget", max_tokens, temperature) -> dict:
+    """The token limit and the temperature of one call. The built-in model,
+    or a model of OpenRouter: as given.
+    Another provider (Settings, Custom): no token limit of ours is sent (that
+    model's own maximum is not known here, so the provider's own holds), and
+    the temperature is the one written in Settings; none written: none is
+    sent (for a model that takes no temperature)."""
+    if target.provider != "other":
+        return {"max_tokens": max_tokens, "temperature": temperature}
+    written = (target.chosen or {}).get("temperature")
+    if written is None:               # Settings hold nothing for it
+        return {"temperature": temperature}
+    return {"temperature": float(written)} if written.strip() else {}
+
+
+def _answer_writer() -> "LLMTarget":
+    """The model that writes an answer: the one the app's Settings chose
+    for it, and with none chosen the built-in model. Its reasoning level is
+    in its extra_params, ready for the call.
+    The guard and the checks have their own model (_llm_target)."""
+    target = _role_target("ANSWER") or _built_in_target()
+    # No level chosen: as before. WRITER_REASONING=none: the writer answers
+    # without thinking first (speed mode). Default "high".
+    usual = "none" if os.environ.get("WRITER_REASONING", "high") == "none" else "high"
+    return LLMTarget(
+        provider     = target.provider,
+        model        = target.model,
+        api_key      = target.api_key,
+        api_base     = target.api_base,
+        extra_params = _level_params(target, usual),
+        chosen       = target.chosen,
+    )
 
 
 def _no_think_params(target: "LLMTarget") -> dict:
@@ -904,7 +1018,8 @@ def _jev_rows_as_of(org_redis, rows: list, to_rank: int) -> list:
 def _jev_select(question: str, org_redis,
                 only_ids: Optional[list[str]] = None,
                 as_of: Optional[dict] = None,
-                on_cands=None) -> tuple[list[dict], dict]:
+                on_cands=None,
+                question_of: Optional[dict] = None) -> tuple[list[dict], dict]:
     """TEST ARM (vector_store="jev"): score EVERY active atomic skill against
     the question with Jev (description + code) and keep the ones at or above
     JEV_MIN_SCORE, best first. No fixed top-K: the set is as large as the
@@ -912,6 +1027,10 @@ def _jev_select(question: str, org_redis,
     as_of given: only skills that existed at as_of["to_rank"] are scored,
     each on the body it had at that commit.
     Returns (skills in _search_skills shape, info)."""
+    _whole_question = question
+    # JEV_SEED_OR=1: the two upper steps of the score also accept code the
+    # answer depends on, not only code that is part of what is asked about.
+    _seed_or = os.environ.get("JEV_SEED_OR", "0") == "1"
     min_score  = float(os.environ.get("JEV_MIN_SCORE", "2.0"))
     max_skills = int(os.environ.get("JEV_MAX_SKILLS", "60"))
     max_chars  = int(os.environ.get("JEV_MAX_CHARS", "300000"))
@@ -971,6 +1090,17 @@ def _jev_select(question: str, org_redis,
         headers={"Authorization": f"Bearer {JEV_KEY}"})
 
     def _score(c: dict) -> None:
+        # question_of: a candidate found by the search for one part of the
+        # question is scored against that part, not against the whole
+        # question (a piece that fully answers one part of six scores low
+        # against all six).
+        part = (question_of or {}).get(c["sid"])
+        question = _whole_question
+        if part and part != _whole_question:
+            question = (f"{part}\n(This is one part of a longer question. "
+                        f"Judge the code against this part only, but within "
+                        f"the subject of the whole question, which is: "
+                        f"{_whole_question})")
         payload = {
             "model": JEV_SELECT_MODEL,
             "state": _strip_desc({
@@ -994,11 +1124,23 @@ def _jev_select(question: str, org_redis,
                     "a mirrored or generated file — which adds nothing the original "
                     "does not",
                     "Loosely related: same area of the codebase, but does not help answer the question",
-                    "Relevant: it is part of a mechanism the question asks about",
-                    "Directly relevant: this code itself does what the question asks about",
+                    "Relevant: it is part of a mechanism the question asks about"
+                    + (", or the answer to the question depends in part on "
+                       "what this code does" if _seed_or else ""),
+                    "Directly relevant: this code itself does what the question asks about"
+                    + (", or the question cannot be answered correctly "
+                       "without knowing what this code does" if _seed_or else ""),
                 ],
             }},
         }
+        if os.environ.get("SEMBLE_REFILL", "0") == "1":
+            # asked apart from the score, in the same call: is this place
+            # a copy of text that exists elsewhere (a translation catalog)?
+            payload["questions"]["derived"] = {
+                "type": "noul",
+                "instructions": _DERIVED_INSTRUCTIONS.replace(
+                    "the `question`",
+                    f"this question about the codebase ({_whole_question})")}
         c["score"], c["cost"] = None, 0.0
         for attempt in range(4):
             try:
@@ -1022,6 +1164,8 @@ def _jev_select(question: str, org_redis,
                 c.pop("err", None)
                 c["score"] = float(ans["score"])
                 c["cost"] = float((data.get("usage") or {}).get("cost") or 0)
+                _dv = ((data.get("answers") or {}).get("derived") or {}).get("noul")
+                c["derived"] = float(_dv) if _dv is not None else 0.0
                 if not globals().get("_usage_shown"):
                     globals()["_usage_shown"] = True
                     print(f"🧾 judge usage (one sample): {data.get('usage')}")
@@ -1064,21 +1208,33 @@ def _jev_select(question: str, org_redis,
               f"({len(cands) - len(firsts)} duplicates scored once)")
 
     scored = [c for c in cands if c["score"] is not None]
+    if os.environ.get("JEV_CALL_TIMES") == "1":
+        for c in sorted(scored, key=lambda c: -c["score"]):
+            print(f"   🧮 {c['score']:.2f}  {c['dk']}")
     _errs = [c["err"] for c in cands if c.get("err")]
     if _errs:
         print(f"⚠️  Jev select: {len(_errs)} call(s) failed. First: {_scrub(_errs[0])}")
     above = sorted((c for c in scored if c["score"] >= min_score),
                    key=lambda c: -c["score"])
     _sg = globals().get("_split_guard")      # present only if the guard diffs are applied
-    out, used = [], 0
-    for c in above:
-        if len(out) >= max_skills or used > max_chars:
-            break
+    # JEV_MIN_SCORE_LOW: places under the line but at or above this lower one
+    # are handed back apart ("below"), best first. The caller takes from them
+    # only when the search ended with fewer seeds than it wants.
+    _floor = float(os.environ.get("JEV_MIN_SCORE_LOW", "0"))
+    low = sorted((c for c in scored
+                  if _floor and c["score"] < min_score),
+                 key=lambda c: -c["score"])
+    out, below, used = [], [], 0
+    for c in above + low:
+        _is_low = c["score"] < min_score
+        if not _is_low and (len(out) >= max_skills or used > max_chars):
+            continue
         if c.get("dup_of"):
             continue                     # same text as a seed already kept
         guard, code = _sg(c["body"]) if _sg else ("", c["body"])
-        used += len(code)
-        out.append({
+        if not _is_low:
+            used += len(code)
+        (below if _is_low else out).append({
             "skill_id":      c["sid"],
             "def_key":       c["dk"],
             "name":          c["sk"].get("skill_name", c["sid"]),
@@ -1092,13 +1248,19 @@ def _jev_select(question: str, org_redis,
             "code":          code,
             "guard":         guard,
             "score":         round(c["score"], 2),
+            "under_floor":   bool(_floor and c["score"] < _floor),
             "is_composite":  False,
             "also":          also_map.get(c["dk"], []),
         })
     info = {
         "candidates": len(cands), "scored": len(scored),
         "failed": len(cands) - len(scored), "above": len(above),
-        "kept": len(out), "min_score": min_score,
+        "kept": len(out), "min_score": min_score, "below": below,
+        # SEMBLE_REFILL=1: the places Jev called a derived copy
+        "derived": [c["sid"] for g in by_text.values()
+                    if (g[0].get("derived") or 0)
+                    > float(os.environ.get("JEV_DERIVED_MIN", "0.65"))
+                    for c in g],
         "cost": round(sum(c["cost"] for c in cands), 4),
         "secs": round(time.time() - t0, 1),
     }
@@ -1533,10 +1695,12 @@ def _name_pool(org_redis, c: dict) -> list[str]:
         near = body if all_names else body[:20000]
     sym = c.get("symbol") or ""
     own = sym if sym and not sym.startswith("<") else ""
-    toks: list[str] = []
-    for t in (_NAME_ANY_RE if all_names else _NAME_RE).findall(near):
-        if t != own and t not in toks:
-            toks.append(t)
+    # Each name once, in the order it first appears. A dict keeps that
+    # order and finds a name at once; the list used before was looked
+    # through for every name, which took seconds on a file with thousands
+    # of names. The result is the same list.
+    toks: list[str] = [t for t in dict.fromkeys(
+        (_NAME_ANY_RE if all_names else _NAME_RE).findall(near)) if t != own]
     if all_names:
         return toks
     toks = toks[:200]
@@ -1624,7 +1788,11 @@ def _triage_question(i: int) -> dict:
                          "from decides when that file is compiled or used; it "
                          "helps when the question asks under which conditions, "
                          "on which platforms or with which options something "
-                         "happens."),
+                         "happens."
+                         # JEV_ALSO_HELPS (default empty = as before): one
+                         # more sentence, set by whoever runs the chain for
+                         # another purpose than answering a question
+                         + os.environ.get("JEV_ALSO_HELPS", "")),
     }
 
 
@@ -1634,6 +1802,11 @@ def _triage_place(i: int, c: dict, around: int) -> str:
     h = c.get("hit")
     if h is None:
         ctx = "\n".join(bl[:around * 2])
+        if c.get("named_in"):
+            # a file reached by its path: the lines that name it, so the
+            # judge sees what is done with it (run, read, written, removed)
+            ctx = ("named in the code it was reached from, in: "
+                   + " | ".join(f"`{l}`" for l in c["named_in"]) + "\n" + ctx)
         if c.get("tnames"):
             ctx += ("\nnames used in the whole body: "
                     + ", ".join(c["tnames"]))
@@ -1663,10 +1836,27 @@ def _triage_packed(client, state: dict, hits: list[dict], around: int):
             used = fixed
         batches[-1].append(i)
         used += size
+    # The calls of one group do not depend on each other: they are sent at
+    # the same time, not one after the other (a group of 280 places is ten
+    # calls; in a row they took 4 seconds).
+    def _one(b: list[int]):
+        if len(b) == 1:
+            # A place too long to fit even alone: Jev would refuse the
+            # call, so it is not sent. The place gets no answer and is
+            # opened in full, exactly as when Jev refused it.
+            _c = hits[b[0]]
+            _size = fixed + _jlen(_triage_place(0, _c, around)) + 4 + q_one
+            if _size > room:
+                print(f"🔎 triage: {_c['file']} `{_c['symbol']}` is too long "
+                      f"for one call ({_size:,} characters, room {room:,}); "
+                      "not asked, opened in full")
+                return {}, 0.0
+        return _jev_triage_hits(client, state, [hits[i] for i in b], around,
+                                _packed=True)
+    with ThreadPoolExecutor(max_workers=len(batches)) as ex:
+        answers = list(ex.map(_one, batches))
     probs, cost = {}, 0.0
-    for b in batches:
-        p, c_ = _jev_triage_hits(client, state, [hits[i] for i in b], around,
-                                 _packed=True)
+    for b, (p, c_) in zip(batches, answers):
         cost += c_
         probs.update({b[j]: v for j, v in p.items()})
     return probs, cost
@@ -1938,6 +2128,21 @@ def _jev_verdict_names_one(client, state: dict, instructions: str,
                             for i in range(len(_pl))},
                          _NONE_NAME: "no part of `code` is needed"},
         }
+    ask_dep = extra is not None and bool(extra.get("ask_depends"))
+    if ask_dep:
+        questions["depends"] = {
+            "type": "score",
+            "instructions": (
+                "An answer to the `question` is being put together. "
+                "`already_established` and `previous_steps` are the code "
+                "that led here, and `reached_because` says how this `code` "
+                "was reached from it. Does the answer to the `question` "
+                "depend on what this `code` does?"),
+            "criteria": _DEPENDS_CRITERIA,
+        }
+    flag_names = list((extra or {}).get("flag_names") or [])
+    if flag_names:
+        questions["flags"] = _flag_question(flag_names)
     as_choice = _names_as_choice() and bool(names)
     if as_choice:
         # One question: which name from `code` should be searched next?
@@ -2006,6 +2211,13 @@ def _jev_verdict_names_one(client, state: dict, instructions: str,
             if ask_keep:
                 kp = (answers.get("keep") or {}).get("noul")
                 extra["keep"] = float(kp) if kp is not None else None
+            if ask_dep:
+                dp = (answers.get("depends") or {}).get("score")
+                extra["depends"] = float(dp) if dp is not None else None
+            if flag_names:
+                fp = (answers.get("flags") or {}).get("probabilities")
+                if fp:
+                    extra["flag_picks"] = {n: float(v) for n, v in fp.items()}
             if ask_parts:
                 # no answer = no picks (the whole body stays)
                 pp = (answers.get("parts") or {}).get("probabilities") or {}
@@ -2155,12 +2367,39 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
     # names Jev now picks.
     names_all = os.environ.get("JEV_NAMES_ALL", "0") == "1"
     # JEV_POINTERS=1: see (d) in _candidates. 0 = as before.
+    # JEV_POINTERS=paths: only the files a body names by their path, see
+    # _pointed_paths.
     pointers = os.environ.get("JEV_POINTERS", "0") == "1"
+    point_paths = os.environ.get("JEV_POINTERS", "0") == "paths"
+    # JEV_TRACE=1 (default 0 = as before): the chain follows only what is
+    # exact. A file named by its path, a file or a definition with exactly
+    # the followed name (of any length). The text search for a word is off.
+    # Who mentions a file is still searched for the files reading starts
+    # from, by the file's whole name only (`generate_corpus.sh`): the
+    # script or the text that names it.
+    # JEV_TRACE=2: the same, and what is left is followed to its end: no
+    # limit on hops (JEV_EXPAND_MAX_HOPS is not used).
+    trace = os.environ.get("JEV_TRACE", "0") in ("1", "2")
+    trace_to_end = os.environ.get("JEV_TRACE", "0") == "2"
     helper_min   = float(os.environ.get("JEV_HELPER_MIN_ACCEPT", "0"))
     # JEV_HELPER_KEEP=1: a helper is attached only when Jev itself says the
     # writer needs it (one more yes/no question in the body's own call, no
     # extra call). JEV_HELPER_MIN_ACCEPT is then not used. 0 = as before.
     helper_keep  = os.environ.get("JEV_HELPER_KEEP", "0") == "1"
+    # JEV_DEPENDS_FROM_HOP=3 (0 = off): from that hop on, the body's own
+    # call carries one more question, "does the answer depend on what this
+    # code does" (the question of the depends round). A body the judge
+    # accepted but the answer does not depend on is not kept and not
+    # followed. No extra call. The line is the middle between "hardly" (1)
+    # and "yes, in part" (2).
+    depends_from = int(os.environ.get("JEV_DEPENDS_FROM_HOP", "0"))
+    # JEV_DEPENDS_FLAGS=1: in the verdict call the judge also says which
+    # function this code calls the answer depends on. The depends round then
+    # asks only about those, not about every function named.
+    _flag_defs = getattr(org_redis, "_definitions", None)
+    _flag_lean = (_flag_defs() if _flag_defs is not None and os.environ.get(
+        "JEV_DEPENDS_FLAGS", "0") == "1" else None)
+    depends_min  = float(os.environ.get("JEV_DEPENDS_GATE_MIN", "1.5"))
     max_hits  = int(os.environ.get("JEV_EXPAND_MAX_HITS", "25"))    # more hits = name is everywhere
     # With the hit triage on, a common name is not dropped: every place is
     # fetched and the triage picks the ones to open. max_hits then only
@@ -2217,13 +2456,18 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                 greps += 1
             _t_n = time.time()
             try:
-                grep_cache[name] = skills_lib.grep_code_ft(
-                    org_redis, pattern=name, is_regex=False, file=None,
-                    struct_types=None,
-                    max_results=max_hits + 1,
-                    exact_total=False,
-                    include_hist=as_of is not None, as_of=as_of,
-                    rank_cache=_ranks)
+                grep_cache[name] = (
+                    # a store that reads the files itself (disk_store.py)
+                    # has its own text search
+                    org_redis.grep(name, max_hits + 1)
+                    if hasattr(org_redis, "grep") else
+                    skills_lib.grep_code_ft(
+                        org_redis, pattern=name, is_regex=False, file=None,
+                        struct_types=None,
+                        max_results=max_hits + 1,
+                        exact_total=False,
+                        include_hist=as_of is not None, as_of=as_of,
+                        rank_cache=_ranks))
             except Exception as e:
                 print(f"⚠️  expand grep `{name}` failed: {_scrub(str(e))}")
                 grep_cache[name] = None
@@ -2236,7 +2480,9 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                                  (grep_cache[name] or {}).get("total_matched", 0))
         return grep_cache[name]
 
-    def _mentions(name: str, why: str) -> list[dict]:
+    def _mentions(name: str, why: str, file_name: bool = False) -> list[dict]:
+        if trace and not file_name:
+            return []          # JEV_TRACE: no text search for a word
         res = _grep(name)
         if not res:
             return []
@@ -2317,7 +2563,7 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
         bodies that mention it (`test_compress` -> tests/test_compress.sh;
         the mention grep finds the wrappers and never the script).
         Current state only; a windowed read keeps the mention path."""
-        if want is not None or as_of is not None or len(name) < 4:
+        if want is not None or as_of is not None or not name:
             return []
         keys = _file_keys(name)
         if len(keys) > max_hits:
@@ -2334,6 +2580,55 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                                    "which the judge chose to follow"})
         return out
 
+    _path_index: dict[str, str] = {}
+
+    def _pointed_paths(n: dict) -> list[dict]:
+        """JEV_POINTERS=paths: the files a body names by their path.
+
+        A script that runs `sh scripts/mid.sh`, a Makefile target that runs
+        `python3 tools/build.py`: the file at that path is what runs next,
+        so it is read without the judge having to pick its name. The text
+        is taken as a path the way a shell would take it: from the top of
+        the repository, or from the folder of the file that names it. Only
+        a path that is a file in the repository counts, so nothing is
+        guessed. A plain word (no dot and no slash) is not taken as a path.
+        Each file goes through the "(definitions)" triage like any place."""
+        if want is not None or as_of is not None:
+            return []
+        if not _path_index:
+            for sym in ("<module>", "<blob>"):
+                for sk in _decode_set(org_redis.smembers(f"symbol_name:{sym}")):
+                    p = skills_lib.parse_def_key(sk[len("symbol:"):])
+                    if p:
+                        _path_index.setdefault(p[0], sk)
+        here = os.path.dirname(n["file"] or "")
+        res: list[dict] = []
+        seen: set = set()
+        for m in re.finditer(r"[\w.-]+(?:/[\w.-]+)*", n["body"] or ""):
+            text = m.group(0)
+            if "." not in text and "/" not in text:
+                continue
+            for path in dict.fromkeys((os.path.normpath(text),
+                                       os.path.normpath(os.path.join(here, text)))):
+                sk = _path_index.get(path)
+                if not sk or path == n["file"] or path in seen \
+                        or _qa_skipped(path):
+                    continue
+                seen.add(path)
+                dk = sk[len("symbol:"):]
+                p = skills_lib.parse_def_key(dk)
+                body = skills_lib.get_code(org_redis, dk)
+                if p and body:
+                    res.append({"file": p[0], "symbol": p[1],
+                                "line": int(p[2]), "struct": p[3],
+                                "body": body, "hit": None,
+                                "named_in": [l.strip() for l in
+                                             (n["body"] or "").splitlines()
+                                             if text in l],
+                                "why": f"it defines `{text}`: it is the file "
+                                       "at that path, which is named there"})
+        return res
+
     def _pointed(n: dict) -> list[dict]:
         """JEV_POINTERS=1: the places a body points to without the judge
         having to choose their names. Used for every body the chain reads,
@@ -2345,6 +2640,8 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
            among all the words of the body it loses the name choice.
          - For the top piece of a file that was cut at its headings
            (INGEST_MARKDOWN): the sections cut out of it."""
+        if point_paths:
+            return _pointed_paths(n)
         if not pointers or want is not None or as_of is not None:
             return []
         text = n["body"] or ""
@@ -2473,14 +2770,37 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
         # max_hits places), and the only route up. Read in full, never
         # triaged: triage sees a few lines of a build file and says no.
         for name in (base, own):
-            if name and len(name) >= 4:
+            if trace and (name is not base or not n.get("start")):
+                # JEV_TRACE: only the whole name of a file reading started
+                # from (the file the command names). Deeper, the same search
+                # asks "who else touches this data file" and brings in code
+                # the command does not run.
+                continue
+            if name:
                 # Upward links only: a build file, a test or a script that
                 # names this source file. Not the file's own body (every
                 # source names itself in its header comment), and not the
                 # includers of a header (#include lines; the triage judges
                 # those well). Q3 log, 2026-11-01: 60 of 109 reverse reads
                 # were those two, with 1 accept among the includers.
-                got = _mentions(name, f"it mentions `{name}`")
+                got = _mentions(name, f"it mentions `{name}`", file_name=trace)
+                if trace:
+                    # JEV_TRACE: another file that names this very file: by
+                    # its name alone, or by a path that ends the way this
+                    # file's path ends (`fuzz/generate_corpus.sh`,
+                    # `open62541/tests/fuzz/generate_corpus.sh`). Not the end
+                    # of a longer name (`test_run.sh` for `run.sh`), and not
+                    # a file of the same name in another folder.
+                    def _names_it(text: str) -> bool:
+                        for m in re.finditer(r"[\w.-]+(?:/[\w.-]+)*", text):
+                            part = os.path.normpath(m.group(0).rstrip("."))
+                            if (part == n["file"]
+                                    or n["file"].endswith("/" + part)
+                                    or part.endswith("/" + n["file"])):
+                                return True
+                        return False
+                    got = [c for c in got if c.get("file") != n["file"]
+                           and _names_it(c.get("body") or "")]
                 if name == base and len(got) > max_hits:
                     # reverse links skip the triage, so nothing would pick
                     # among them: a file named in this many places links nothing
@@ -2529,7 +2849,7 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                 return list(n.get("extra") or []) + (chosen + out)[:per_node]
 
         toks: list[str] = []
-        for t in _NAME_RE.findall(near):
+        for t in (_NAME_ANY_RE if names_all else _NAME_RE).findall(near):
             if t != own and t not in toks:
                 toks.append(t)
         if not names_all:
@@ -2694,7 +3014,8 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
     decisions: list[dict] = []
     by_key: dict = {}          # every candidate that was judged, by address
 
-    instructions = "Does this `code` help answer the `question`?"
+    instructions = ("Does this `code` help answer the `question`?"
+                    + os.environ.get("JEV_ALSO_HELPS", ""))
 
     def _link(c: dict) -> str:
         """The matching line of a candidate, with one line around it."""
@@ -2840,7 +3161,8 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                 print(f"🌱 seed names `{n['symbol']}` ({n['file']}): "
                       f"follow={n.get('follow')} —" + _fmt_picks(picks))
         # budget is per hop, so a chain can go deeper than one hop
-        while level and hops < max_hops and len(added) < max_add and used < max_chars:
+        while (level and (trace_to_end or hops < max_hops)
+               and len(added) < max_add and used < max_chars):
             _t_h = time.time()                 # timing only: start of this hop
             # All names of this hop are known now: note them, search the
             # new ones together, then build the candidates from the cache.
@@ -2883,6 +3205,8 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                         # already reached from another step: remember the link
                         if k in by_key:
                             n.setdefault("also", []).append(by_key[k])
+                            by_key[k].setdefault("routes", []).append(
+                                (n, c.get("why") or ""))
                         continue
                     seen.add(k)
                     by_key[k] = c
@@ -2929,6 +3253,8 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                         if k in seen or not c["body"]:
                             if k in by_key:
                                 n.setdefault("also", []).append(by_key[k])
+                                by_key[k].setdefault("routes", []).append(
+                                    (n, c.get("why") or ""))
                             continue
                         seen.add(k)
                         by_key[k] = c
@@ -2974,6 +3300,26 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                 _from = (triage_from if hops + 1 >= triage_hop
                          else max(triage_from, max_hits + 1))
                 work = [(k, g) for k, g in groups.items() if len(g) >= _from]
+                # JEV_TRIAGE_GROUP=1 (default 0 = as before): the triage
+                # calls that come from the same body are sent as one. They
+                # share the question, the chain so far and the body they
+                # were reached from; only the name followed differs, and
+                # each place already says which name it mentions or defines.
+                # The same places are triaged as before: a name that was
+                # not triaged alone is not triaged here either.
+                if os.environ.get("JEV_TRIAGE_GROUP", "0") == "1":
+                    _by_body: dict = {}
+                    for (_pid, _name), _g in work:
+                        _e = _by_body.setdefault(_pid, ([], []))
+                        _e[0].append(_name)
+                        _e[1].extend(_g)
+                    _n_before = len(work)
+                    work = [((_pid, _names[0] if len(_names) == 1 else
+                              f"(several names: {', '.join(_names)})"), _g)
+                            for _pid, (_names, _g) in _by_body.items()]
+                    print(f"🔎 triage grouped hop {hops + 1}: {_n_before} "
+                          f"calls → {len(work)} (one per body), "
+                          f"{sum(len(_g) for _k, _g in work)} places")
                 dropped: set = set()
 
                 def _triage(item):
@@ -2983,9 +3329,12 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                         "question": question,
                         "already_established": n["chain"],
                         "reached_from": f"`{n['symbol']}` in {n['file']}",
-                        "following_name": (name if name != "(definitions)" else
-                                           "the names this body uses; each place "
-                                           "below defines one of them"),
+                        "following_name": (
+                            "the names this body uses; each place below "
+                            "defines one of them" if name == "(definitions)"
+                            else "several names of this body; each place "
+                                 "below says which name it mentions or defines"
+                            if name.startswith("(several names: ") else name),
                     })
                     # JEV_TRIAGE_NAMES=1: each definition is shown with the
                     # names its whole body uses (the same list the full read
@@ -2994,6 +3343,18 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                         for c in g:
                             if c.get("hit") is None and "tnames" not in c:
                                 c["tnames"] = _name_pool(org_redis, c)
+                    if len(g) > 30:
+                        # a group of more than one call: which body it comes
+                        # from and which names bring the most places
+                        _per: dict = {}
+                        for c in g:
+                            _m = re.search(r"it defines `([^`]+)`", c.get("why") or "")
+                            _nm = _m.group(1) if _m else name
+                            _per[_nm] = _per.get(_nm, 0) + 1
+                        print(f"🔎 large triage group `{name}` from {n['file']} "
+                              f"`{n['symbol']}`: {len(g)} places · "
+                              + " · ".join(f"`{k}` {v}" for k, v in sorted(
+                                  _per.items(), key=lambda t: -t[1])))
                     probs, c_ = _jev_triage_hits(client, st, g)
                     if not probs:
                         return name, len(g), 0, c_, n.get("root_i")
@@ -3157,6 +3518,15 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                     c["_chars"] = sum(len(str(v)) for v in state.values())
                     if helper_keep:
                         more["ask_keep"] = True
+                    if _flag_lean is not None:
+                        _fn = list(_depends_names(
+                            _flag_lean, c["excerpt"], c["symbol"], c["file"]))
+                        if not _fn:
+                            c["flags"] = []      # it calls no function
+                        elif len(_fn) < _JEV_MAX_CHOICES:
+                            more["flag_names"] = _fn
+                    if depends_from and hops >= depends_from:
+                        more["ask_depends"] = True
                     # JEV_LOCAL_VERDICT=3: a body reached through a mention
                     # is thought of as parts. In the SAME call Jev says, part
                     # by part, whether it is needed. No extra call.
@@ -3234,6 +3604,15 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
                                 c["excerpt"], c["cut"] = c["around"], True
                                 c["local_used"] = True
                     _apply(c, raw_v, _p, picks, derived, state, pool)
+                    if "flag_picks" in more:
+                        c["flags"] = _picked(more["flag_picks"])
+                    _dep = more.get("depends")
+                    if _dep is not None:
+                        c["reason"] = f"{c.get('reason') or ''} depends={_dep:.2f}"
+                        if c.get("verdict") == "accept" and _dep < depends_min:
+                            c["verdict"] = c["verdict_raw"] = "reject"
+                            c["follow"], c["signpost"] = [], False
+                            c["reason"] += " (not kept: the answer does not depend on it)"
 
             def _judge_batch(group: list[dict]) -> None:
                 """JEV_BATCH_SIBLINGS=1: the candidates under one parent in
@@ -3736,6 +4115,28 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
     finally:
         client.close()
 
+    def _named_way(c: dict, open_: tuple = ()):
+        """The steps to a place that use no shared word, or None.
+
+        A place is kept with the first way it was reached. When that way
+        goes through a shared word ("it mentions"), the place can still be
+        reached a second way: a file on the way names it by its path, or
+        uses a name it defines. Those other ways are kept in "routes". The
+        way without a shared word is the one to report."""
+        if c.get("parent") is None:
+            return list(c["trail"])                  # a place reading started from
+        for p, why in [(c["parent"], c.get("why") or "")] + (c.get("routes") or []):
+            if "it mentions `" in why or id(p) in open_:
+                continue
+            steps = _named_way(p, open_ + (id(c),))
+            if steps is not None:
+                return steps + [f"`{c['symbol']}` in {c['file']} ({why})"]
+        return None
+
+    for c in added:
+        if "(it mentions `" in " ".join(c["trail"]):
+            c["trail"] = _named_way(c) or c["trail"]
+
     out: list[dict] = []
     for c in added:
         guard, code = _split_guard(c["excerpt"])
@@ -3761,6 +4162,7 @@ def _jev_expand(question: str, org_redis, seeds: list[dict],
             "skill_id":      sid,
             "name":          sid or f"{c['symbol']} ({c['file']})",
             "description":   "[found by following names] " + " → ".join(c["trail"]),
+            "flags":         c.get("flags"),
             "file_path":     c["file"],
             "symbol":        c["symbol"],
             "suggested":     False,
@@ -3938,9 +4340,9 @@ async def _final_answer_stream(question, retrieved_context, evidence, synth_targ
     try:
         stream = await litellm.acompletion(
             model=synth_target.model, api_key=synth_target.api_key,
-            api_base=synth_target.api_base, max_tokens=max_tokens,
+            api_base=synth_target.api_base,
             messages=msgs, stream=True, stream_options={"include_usage": True},
-            temperature=0.2,
+            **_call_limits(synth_target, max_tokens, 0.2),
             **dict(synth_target.extra_params or {}),
         )
         async for chunk in stream:
@@ -3952,6 +4354,329 @@ async def _final_answer_stream(question, retrieved_context, evidence, synth_targ
     except Exception as e:
         yield _sse_event({"type": "error", "message": f"Final synthesis failed: {_scrub(str(e))}"})
 
+
+# ── The "depends" round ───────────────────────────────────────────────────────
+# JEV_DEPENDS_ROUND=1. After the chains, functions that the accepted code
+# uses by name, and whose own code is not in the evidence, are put to the
+# judge with a different question: not "is this code relevant" but "does the
+# answer depend on what this code does", shown together with the accepted
+# code that uses it. A function accepted this way is evidence too, so the
+# functions it uses are asked about in the next round; the rounds end when a
+# round accepts nothing new.
+# Tested by hand on xz Q7 and Q3 (2026-12-03): `coder_normal` 0.67 with the
+# plain question, 2.01 to 2.16 with this one; unrelated code under 0.3.
+#
+# JEV_DEPENDS_FLAGS=1. Which functions are asked about. Without it: every
+# function the accepted code names (237 calls on xz Q3). With it: when a
+# piece of code is judged (in the chains, and here), the same call also asks
+# which of the functions it calls the answer depends on; only those are asked
+# about. A piece that was never asked this (a starting piece, a failed call)
+# has every function it names asked about, as without the switch.
+_DEPENDS_CRITERIA = [
+    "No: the answer would be the same without this code. The accepted "
+    "evidence does not use it for anything the question asks about, or it is "
+    "a derived copy of text that exists elsewhere in the repository in its "
+    "original form — a translation or localisation catalog, a mirrored or "
+    "generated file",
+    "Hardly: the accepted evidence uses it, but only for something the "
+    "question does not ask about",
+    "Yes, in part: what this code does decides a value, a condition or a "
+    "step that the accepted evidence relies on for what the question asks",
+    "Yes, fully: the question cannot be answered correctly without knowing "
+    "what this code does",
+]
+_DEPENDS_WORD = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _flag_question(names: list) -> dict:
+    """One choice over the functions a piece of code calls: which one does
+    the answer depend on? Read by _picked(), like the names to follow."""
+    return {
+        "type": "choice",
+        "instructions": (
+            "An answer to the `question` is being put together. `code` "
+            "calls other functions, and their own code is not shown here. "
+            "Does the answer to the `question` depend on what one of these "
+            "functions does? Pick the function whose own code must be read "
+            "to answer the `question` correctly. Pick \"(none of these)\" "
+            "if the answer does not depend on what any of them does."),
+        "criteria": {**{n: f'the answer depends on what "{n}" does'
+                        for n in names},
+                     _NONE_NAME: "the answer does not depend on what any "
+                                 "of these functions does"},
+    }
+
+
+def _depends_names(lean, code: str, own: str, file_path: str) -> dict:
+    """The functions `code` names: {name: [(address, parts), ...]}, in the
+    order they appear. `own` is the name of the piece itself (left out).
+    Several functions can share a name (`main`, `setup` in every test file):
+    then only the one in the same file is surely the one meant."""
+    out: dict = {}
+    for w in _DEPENDS_WORD.findall(code or ""):
+        if w == own or w in out:
+            continue
+        defs = [(dk, skills_lib.parse_def_key(dk)) for dk in lean.get(w, ())]
+        defs = [(dk, p) for dk, p in defs
+                if p and p[3].lower().startswith(("function", "method"))]
+        if len(defs) > 1:
+            defs = [(dk, p) for dk, p in defs if p[0] == file_path]
+        out[w] = defs
+    return {w: d for w, d in out.items() if d}
+
+
+def _depends_near(body: str, name: str, room: int) -> str:
+    """The lines of `body` nearest to the lines that use `name`, as many as
+    fit in `room` characters. Used only when the whole body does not fit."""
+    lines = body.splitlines()
+    at = [i for i, l in enumerate(lines) if name in _DEPENDS_WORD.findall(l)]
+    if not at:
+        return ""
+    keep, r = set(at), 0
+    while True:
+        wider = {j for i in at for j in range(i - r - 1, i + r + 2)
+                 if 0 <= j < len(lines)}
+        if wider == keep or _jlen("\n".join(lines[j] for j in sorted(wider))) > room:
+            break
+        keep, r = wider, r + 1
+    out, last = [], None
+    for j in sorted(keep):
+        if last is not None and j != last + 1:
+            out.append("…")
+        out.append(lines[j])
+        last = j
+    return "\n".join(out)
+
+
+def _depends_round(question: str, org_redis, skills: list[dict]) -> tuple[list, dict]:
+    """See the note above. Returns (the pieces accepted, figures for the log)."""
+    t0 = time.time()
+    info = {"rounds": 0, "asked": 0, "accepted": 0, "failed": 0, "secs": 0.0,
+            "not_flagged": 0, "cost": 0.0}
+    defs = getattr(org_redis, "_definitions", None)
+    if defs is None:
+        return [], info                  # only the store that reads from disk
+    lean = defs()
+    use_flags = os.environ.get("JEV_DEPENDS_FLAGS", "0") == "1"
+    line = float(os.environ.get("JEV_DEPENDS_MIN_SCORE",
+                                os.environ.get("JEV_MIN_SCORE", "1.9")))
+    body_max = int(os.environ.get("JEV_BODY_MAX_CHARS", "60000"))
+    workers = int(os.environ.get("JEV_CONCURRENCY", "128"))
+    held = {(s.get("file_path", ""), s.get("symbol", "")) for s in skills}
+    names = [f"{s.get('symbol')} ({s.get('file_path')})" for s in skills]
+    judged: set = set()
+    new, out = list(skills), []
+    client = httpx.Client(
+        timeout=60,
+        limits=httpx.Limits(max_connections=workers,
+                            max_keepalive_connections=workers),
+        headers={"Authorization": f"Bearer {JEV_KEY}"})
+
+    def _ask(c: dict) -> None:
+        uses = [f"in {w}: {l}" for w, l in c["uses"]]
+        state = {"file": c["p"][0], "symbol": c["p"][1],
+                 "code": c["body"][:body_max],
+                 "already_in_evidence": names,
+                 "used_in_evidence_by": uses}
+        text = ("An answer to this question about the codebase is being put "
+                f"together: {question} `already_in_evidence` lists the pieces "
+                "of code accepted so far. `used_in_evidence_by` shows the "
+                "lines of those pieces that use the name of this piece of "
+                "code (`code`), and `calling_code` is the accepted code those "
+                "lines are in. Does the answer to the question depend on what "
+                "this piece of code does?")
+        questions = {"rel": {"type": "score", "instructions": text,
+                             "criteria": _DEPENDS_CRITERIA}}
+        # The same call says which functions THIS code calls matter, for
+        # the next round. Too many names for one choice: not asked, and the
+        # next round asks about them all.
+        c["flags"] = None
+        own = []
+        if use_flags:
+            own = list(_depends_names(lean, state["code"], c["p"][1], c["p"][0]))
+            if not own:
+                c["flags"] = []
+            elif len(own) < _JEV_MAX_CHOICES:
+                fq = _flag_question(own)
+                fq["instructions"] = (f"The `question` is: {question} "
+                                      + fq["instructions"])
+                questions["flags"] = fq
+        # The accepted code that uses it: whole when it fits in one call,
+        # otherwise each one's lines nearest to the use, an equal share each.
+        room = (_jev_call_room() - _jlen(json.dumps(state))
+                - _jlen(json.dumps(questions)) - 200)
+        callers = dict(c["callers"])
+        if sum(_jlen(b) for b in callers.values()) > room:
+            share = max(0, room) // max(1, len(callers))
+            callers = {w: _depends_near(b, c["p"][1], share)
+                       for w, b in callers.items()}
+        state["calling_code"] = callers
+        payload = {"model": JEV_SELECT_MODEL, "state": state,
+                   "questions": questions}
+        c["score"], c["cost"] = None, 0.0
+        for attempt in range(4):
+            try:
+                res = client.post(JEV_URL, json=payload)
+            except httpx.HTTPError as e:
+                c["err"] = f"{type(e).__name__}: {_scrub(str(e))[:200]}"
+                time.sleep(2 ** attempt)
+                continue
+            if res.status_code == 429 or res.status_code >= 500:
+                time.sleep(2 ** attempt)
+                continue
+            try:
+                data = res.json()
+            except ValueError:
+                data = {}
+            answers = data.get("answers") or {}
+            ans = answers.get("rel") or {}
+            if res.status_code == 200 and "score" in ans:
+                c.pop("err", None)
+                c["score"] = float(ans["score"])
+                c["cost"] = float((data.get("usage") or {}).get("cost") or 0)
+                fp = (answers.get("flags") or {}).get("probabilities")
+                if fp:
+                    c["flags"] = _picked({n: float(v) for n, v in fp.items()})
+            else:
+                c["err"] = f"HTTP {res.status_code} {res.text[:200]}"
+            return
+
+    try:
+        while new:
+            # The functions the new evidence uses by name and does not hold.
+            # A piece that carries the judge's flags: only the flagged ones.
+            cands: dict[str, dict] = {}
+            for s in new:
+                who = f"{s.get('symbol')} ({s.get('file_path')})"
+                code = s.get("code") or ""
+                found = _depends_names(lean, code, s.get("symbol"),
+                                       s.get("file_path"))
+                flags = s.get("flags") if use_flags else None
+                for w, w_defs in found.items():
+                    w_defs = [(dk, p) for dk, p in w_defs
+                              if dk not in judged and (p[0], p[1]) not in held]
+                    if not w_defs:
+                        continue
+                    if flags is not None and w not in flags:
+                        info["not_flagged"] += 1
+                        continue
+                    lines = [ln.strip() for ln in code.splitlines()
+                             if w in _DEPENDS_WORD.findall(ln)]
+                    for dk, p in w_defs:
+                        c = cands.setdefault(dk, {"dk": dk, "p": p,
+                                                  "uses": [], "callers": {}})
+                        c["uses"] += [(s.get("symbol"), ln) for ln in lines]
+                        c["callers"][who] = code
+            for c in cands.values():
+                c["body"] = _judge_body(
+                    org_redis.hget(f"code:{c['dk']}", "body") or "")
+            todo = [c for c in cands.values() if c["body"]]
+            if not todo:
+                break
+            judged.update(c["dk"] for c in todo)
+            info["rounds"] += 1
+            info["asked"] += len(todo)
+            with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as ex:
+                list(ex.map(_ask, todo))
+            info["failed"] += sum(1 for c in todo if c["score"] is None)
+            info["cost"] += sum(c["cost"] for c in todo)
+            new = []
+            for c in sorted((c for c in todo if c["score"] is not None),
+                            key=lambda c: -c["score"]):
+                if os.environ.get("JEV_CALL_TIMES") == "1":
+                    print(f"   🔗 {c['score']:.2f}  {c['dk']}  "
+                          f"(used by {', '.join(sorted(c['callers']))})"
+                          + (f"  flags: {', '.join(c['flags']) or 'none'}"
+                             if c["flags"] is not None else ""))
+                if c["score"] < line:
+                    continue
+                guard_, code_ = _split_guard(c["body"])
+                by = sorted(c["callers"])
+                sk = {
+                    "skill_id":      "",
+                    "def_key":       c["dk"],
+                    "name":          f"{c['p'][1]} ({c['p'][0]})",
+                    "description":   ("[the answer depends on it: used by "
+                                      + ", ".join(by) + "]"),
+                    "flags":         c["flags"],
+                    "file_path":     c["p"][0],
+                    "symbol":        c["p"][1],
+                    "suggested":     False,
+                    "is_obsolete":   False,
+                    "reconstructed": False,
+                    "code":          code_,
+                    "guard":         guard_,
+                    "score":         round(c["score"], 2),
+                    "is_composite":  False,
+                    "trail":         [f"`{c['p'][1]}` in {c['p'][0]} "
+                                      f"(used by {', '.join(by)})"],
+                    "cut":           False,
+                    "body_chars":    len(c["body"]),
+                    "body_sha256":   _sha(c["body"]),
+                }
+                held.add((c["p"][0], c["p"][1]))
+                names.append(sk["name"])
+                out.append(sk)
+                new.append(sk)
+            info["accepted"] = len(out)
+    finally:
+        client.close()
+    info["secs"] = round(time.time() - t0, 1)
+    if os.environ.get("JEV_CALL_TIMES") == "1":
+        print(f"🔗 depends round: judge cost ${info['cost']:.3f}"
+              + (f", {info['not_flagged']} function names not asked about "
+                 "(not flagged)" if use_flags else ""))
+    return out, info
+
+# ── Which of Semble's kinds of files a question needs
+# SEMBLE_CONTENT=judge. Semble sorts files into three groups: code, docs and
+# config. Before the search the judge is asked, once per question, which
+# groups could hold a part of the answer; the search then covers only those.
+# With every group searched, translation catalogs (a "docs" kind for Semble)
+# took more than half of the starting places on xz (Q3, Q7, 2026-12-03).
+def _semble_content(question: str, store) -> list:
+    """The groups to search, or [] to search them all (nothing to choose
+    from, or the call failed)."""
+    t0 = time.time()
+    try:
+        kinds = store.kinds()
+    except Exception as e:
+        print(f"⚠️  Semble content: kinds not read ({_scrub(str(e))[:120]}); "
+              f"every group is searched")
+        return []
+    present = [g for g in kinds if kinds[g]]
+    if len(present) < 2:
+        return []
+    state = {"question": question,
+             "files_in_repository": {
+                 g: ", ".join(f"{k} ({n} files)" for k, n in kinds[g].items())
+                 for g in present}}
+    questions = {g: {
+        "type": "noul",
+        "instructions": (
+            "`files_in_repository` lists the kinds of files of this "
+            f"repository in groups. Could a file of the group \"{g}\" hold a "
+            "part of the answer to the `question`? Answer no for a group that "
+            "only holds copies of text whose original is elsewhere in the "
+            "repository, such as translation or localisation catalogs, "
+            "unless the `question` is about those copies.")}
+        for g in present}
+    try:
+        res = httpx.post(JEV_URL, timeout=30,
+                         headers={"Authorization": f"Bearer {JEV_KEY}"},
+                         json={"model": JEV_MODEL, "state": state,
+                               "questions": questions})
+        answers = res.json().get("answers") or {}
+        said = {g: float((answers.get(g) or {})["noul"]) for g in present}
+    except Exception as e:
+        print(f"⚠️  Semble content: the judge gave no answer "
+              f"({_scrub(str(e))[:120]}); every group is searched")
+        return []
+    chosen = [g for g in present if said[g] > 0.5]
+    print(f"🗂️  Semble content: {', '.join(chosen) or 'none chosen, so all'} "
+          f"(judge: " + " ".join(f"{g}={said[g]:.2f}" for g in present)
+          + f") in {round(time.time() - t0, 2)}s")
+    return chosen
 
 async def _gather_evidence(question: str, org_redis, org_redis_binary, as_of,
                            target=None):
@@ -3965,22 +4690,69 @@ async def _gather_evidence(question: str, org_redis, org_redis_binary, as_of,
     #    store. Jev then scores only those. If the store cannot answer,
     #    Jev scores every atomic skill instead (more work, nothing lost).
     _pre_ids = None
-    _k = int(os.environ.get("JEV_PREFILTER_TOP_K", "400"))
-    try:
-        _t_search = time.time()
-        _hits = await asyncio.to_thread(
-            lambda: _knn_candidates(question, org_redis_binary,
-                                    embedding=None, top_k=_k,
-                                    include_obsolete=as_of is not None,
-                                    store=_VECTOR_STORE.get(), atomics_only=True,
-                                    as_of=as_of))
-        info["search_secs"] = round(time.time() - _t_search, 2)
-        _pre_ids = [sid for sid, _sc in _hits]
-        _m = (f"Embedding search ({_VECTOR_STORE.get()}) returned "
-              f"{len(_pre_ids)} skills (asked for {_k}).")
-    except Exception as e:
-        _m = (f"Embedding search failed ({_scrub(str(e))[:120]}) — "
-              f"Jev scores every atomic skill instead.")
+    _k = int(os.environ.get("JEV_PREFILTER_TOP_K", "40"))
+    # QA_START=semble (default index = as before): where reading starts is
+    # found by Semble, and every piece is read from the files on disk
+    # (semble_start.py). No index and no embeddings of our own are used:
+    # from here on `org_redis` is the repository on disk.
+    _q_of, _part_of = None, {}
+    if os.environ.get("QA_START", "index") == "semble":
+        try:
+            import semble_start
+            yield "status", ("Bringing the index in line with the repository "
+                             "(longest on the first question after the app "
+                             "starts)...")
+            org_redis = await asyncio.to_thread(semble_start.store)
+            _content = []
+            if os.environ.get("SEMBLE_CONTENT") == "judge":
+                (_queries, _rs), _content = await asyncio.gather(
+                    _search_queries(question),
+                    asyncio.to_thread(_semble_content, question, org_redis))
+            else:
+                _queries, _rs = await _search_queries(question)
+            _pre_ids, _si = await asyncio.to_thread(
+                org_redis.start_pieces, _queries, _k, (), _content)
+            # The lean index is brought in line with the files here, so its
+            # time is shown on its own. Before, this happened at the first
+            # name search and its time was counted inside the chains.
+            _t_cut = time.time()
+            await asyncio.to_thread(org_redis._definitions)
+            _si["cut_secs"] = round(time.time() - _t_cut, 2)
+            _si["cut_files"] = (getattr(org_redis, "lean_did", None)
+                                or {}).get("cut")
+            # SEMBLE_SCORE_BY_PART=0: every piece is scored against the
+            # whole question, as before.
+            if os.environ.get("SEMBLE_SCORE_BY_PART", "1") != "0":
+                _part_of = dict(org_redis.found_by)
+                _q_of = {dk: _queries[i] for dk, i in _part_of.items()}
+        except Exception as e:
+            print(f"❌ Semble search failed: {_scrub(str(e))}")
+            yield "error", f"Semble search failed: {_scrub(str(e))[:200]}"
+            return
+        info["search_secs"] = _si["search_secs"]
+        info["semble"] = _si
+        info["rephrase_secs"] = _rs
+        _m = (f"Semble search: {_si['queries']} queries (rephrased in {_rs}s), "
+              f"{_si['chunks']} of {_si['of']} chunks in {_si['files']} files "
+              f"= {_si['pieces']} pieces (asked for {_k} per query, got "
+              f"{_si['per_query']}); index {_si['index_secs']}s, "
+              f"search {_si['search_secs']}s.")
+    else:
+        try:
+            _t_search = time.time()
+            _hits = await asyncio.to_thread(
+                lambda: _knn_candidates(question, org_redis_binary,
+                                        embedding=None, top_k=_k,
+                                        include_obsolete=as_of is not None,
+                                        store=_VECTOR_STORE.get(), atomics_only=True,
+                                        as_of=as_of))
+            info["search_secs"] = round(time.time() - _t_search, 2)
+            _pre_ids = [sid for sid, _sc in _hits]
+            _m = (f"Embedding search ({_VECTOR_STORE.get()}) returned "
+                  f"{len(_pre_ids)} skills (asked for {_k}).")
+        except Exception as e:
+            _m = (f"Embedding search failed ({_scrub(str(e))[:120]}) — "
+                  f"Jev scores every atomic skill instead.")
     print(f"🧭 {_m}")
     yield "status", _m
 
@@ -4016,7 +4788,106 @@ async def _gather_evidence(question: str, org_redis, org_redis_binary, as_of,
 
     try:
         skills, _ji = await asyncio.to_thread(
-            _jev_select, question, org_redis, _pre_ids, as_of, _search_ahead)
+            _jev_select, question, org_redis, _pre_ids, as_of, _search_ahead,
+            _q_of)
+        # SEMBLE_REFILL=1: a place Jev called a derived copy (a translation
+        # catalog) does not count as one of the K places of its query. The
+        # next places of Semble's ranking are taken in its stead and scored,
+        # until a round finds no new derived copy or Semble has no new place.
+        if (os.environ.get("SEMBLE_REFILL", "0") == "1"
+                and os.environ.get("QA_START", "index") == "semble"
+                and _ji.get("derived")):
+            _t_rf = time.time()
+            _skip, _known = set(_ji["derived"]), set(_pre_ids)
+            _rounds = _added = 0
+            while True:
+                _ids2, _si2 = await asyncio.to_thread(
+                    org_redis.start_pieces, _queries, _k, _skip, _content)
+                _new = [i for i in _ids2 if i not in _known]
+                if not _new:
+                    break
+                _rounds += 1
+                _added += len(_new)
+                _known.update(_new)
+                _pre_ids = _pre_ids + _new
+                if _q_of is not None:
+                    for dk in _new:
+                        if dk in org_redis.found_by:
+                            _part_of[dk] = org_redis.found_by[dk]
+                            _q_of[dk] = _queries[_part_of[dk]]
+                _more, _ji2 = await asyncio.to_thread(
+                    _jev_select, question, org_redis, _new, as_of, None, _q_of)
+                skills = sorted(skills + _more, key=lambda s: -s["score"])
+                for _f in ("candidates", "scored", "failed", "above", "kept"):
+                    _ji[_f] += _ji2[_f]
+                _ji["cost"] = round(_ji["cost"] + _ji2["cost"], 4)
+                _ji["secs"] = round(_ji["secs"] + _ji2["secs"], 1)
+                _d2 = set(_ji2.get("derived") or []) - _skip
+                if not _d2:
+                    break
+                _skip |= _d2
+            org_redis._given = set(_known)
+            print(f"♻️  refill: {len(_skip)} derived copies set aside, "
+                  f"{_added} more places scored in {_rounds} round(s), "
+                  f"in {round(time.time() - _t_rf, 1)}s")
+        # No place passed the judge: the next places of Semble's ranking are
+        # scored, K at a time, until one passes or Semble has no new place.
+        # JEV_SEED_TARGET: the seeds wanted before the search stops (default
+        # 1: go on only when nothing passed). JEV_SEED_MAX_PLACES: the places
+        # scored at most (unset: until Semble has no new place).
+        _want = int(os.environ.get("JEV_SEED_TARGET", "1"))
+        _most = int(os.environ.get("JEV_SEED_MAX_PLACES", "0"))
+        if (len(skills) < _want and _pre_ids
+                and os.environ.get("QA_START", "index") == "semble"):
+            _t_nx = time.time()
+            _known = set(_pre_ids)
+            _rounds = 0
+            while len(skills) < _want and (not _most or len(_known) < _most):
+                _ids2, _si2 = await asyncio.to_thread(
+                    org_redis.start_pieces, _queries, _k, _known, _content)
+                _new = [i for i in _ids2 if i not in _known]
+                if not _new:
+                    break
+                _rounds += 1
+                _known.update(_new)
+                _pre_ids = _pre_ids + _new
+                if _q_of is not None:
+                    for dk in _new:
+                        if dk in org_redis.found_by:
+                            _part_of[dk] = org_redis.found_by[dk]
+                            _q_of[dk] = _queries[_part_of[dk]]
+                _more, _ji2 = await asyncio.to_thread(
+                    _jev_select, question, org_redis, _new, as_of, None, _q_of)
+                skills = sorted(skills + _more, key=lambda s: -s["score"])
+                for _f in ("candidates", "scored", "failed", "above", "kept"):
+                    _ji[_f] += _ji2[_f]
+                _ji["cost"] = round(_ji["cost"] + _ji2["cost"], 4)
+                _ji["secs"] = round(_ji["secs"] + _ji2["secs"], 1)
+                _ji["below"] = _ji.get("below", []) + _ji2.get("below", [])
+            org_redis._given = set(_known)
+            print(f"⏭️  fewer than {_want} seed(s) in the first {_k} places: "
+                  f"{_rounds} more round(s), {len(_known)} places scored in all, "
+                  f"{len(skills)} seed(s), in {round(time.time() - _t_nx, 1)}s")
+        # The search is over and the seeds are still fewer than wanted: the
+        # best-scored places under the line (down to JEV_MIN_SCORE_LOW) fill
+        # the gap, best first, and no further than the wanted number.
+        _below = sorted(_ji.pop("below", None) or [], key=lambda s: -s["score"])
+        _under = [s for s in _below if s.get("under_floor")]
+        _below = [s for s in _below if not s.get("under_floor")]
+        if len(skills) < _want and _below:
+            _take = _below[:_want - len(skills)]
+            skills = sorted(skills + _take, key=lambda s: -s["score"])
+            _ji["kept"] += len(_take)
+            print(f"⬇️  {len(_take)} seed(s) taken from under the line: "
+                  + ", ".join(f"{s['score']:.2f} {s['symbol']}" for s in _take))
+        # No seed at all, even at the floor: take the best-scored places under
+        # the floor, best first, so the writer is never called with nothing.
+        if not skills and _under:
+            _take = _under[:_want]
+            skills = list(_take)
+            _ji["kept"] += len(_take)
+            print(f"⬇️  0 seeds at the floor: {len(_take)} taken from under it: "
+                  + ", ".join(f"{s['score']:.2f} {s['symbol']}" for s in _take))
         info["select"] = _ji
         if _pre_ids and skills:
             # Where the kept seeds sat in the embedding ranking: tells whether
@@ -4031,7 +4902,9 @@ async def _gather_evidence(question: str, org_redis, org_redis_binary, as_of,
                 print(f"🎯 {_rl}")
                 for r, s in _ranked:
                     print(f"   🎯 rank {r:>3}  score {s['score']:.2f}  "
-                          f"{s['file_path']} `{s['symbol']}`")
+                          f"{s['file_path']} `{s['symbol']}`"
+                          + (f"  · query {_part_of[s['skill_id']]}"
+                             if s['skill_id'] in _part_of else ""))
                 info["seed_ranks"] = _ranks
         _msg = (f"Jev kept {_ji['kept']} of {_ji['scored']} skills "
                 f"(score >= {_ji['min_score']}, {_ji['above']} above the cut, "
@@ -4056,6 +4929,16 @@ async def _gather_evidence(question: str, org_redis, org_redis_binary, as_of,
                 memory=_jev_mem, as_of=as_of, warm=_warm)
             skills = skills + _extra
             _jev_mem.add_seen(_extra)
+            if os.environ.get("JEV_DEPENDS_ROUND", "0") == "1":
+                _dep, _di = await asyncio.to_thread(
+                    _depends_round, question, org_redis, skills)
+                skills = skills + _dep
+                _jev_mem.add_seen(_dep)
+                info["depends"] = _di
+                print(f"🔗 depends round: {_di['asked']} functions asked "
+                      f"about in {_di['rounds']} round(s), "
+                      f"{_di['accepted']} accepted, {_di['failed']} failed, "
+                      f"in {_di['secs']}s")
             _start_leads = _jev_mem.new_leads(_xi.get("leads") or [])
             info["expand"] = {k: v for k, v in _xi.items() if k != "leads"}
             _xm = (f"Expansion added {_xi['added']} leads over "
@@ -4101,6 +4984,204 @@ def _print_seed_report(per_seed: list[dict], answer: str) -> None:
           + (f" ({100 * q_cost / total_cost:.0f}%)" if total_cost else ""))
 
 
+# ── The writer's second turn ──────────────────────────────────────────────────
+# WRITER_SECOND_TURN=1 (default 0 = as before). The answer is written first,
+# as always. Then the writer is shown its own answer and asked which code the
+# answer says it was not shown. Those bodies are read from the repository by
+# name (no judge call), and the writer writes only the part that was missing,
+# which is added below the answer.
+# The two extra calls are small: they carry the answer and the bodies asked
+# for, not the evidence again.
+# No limit is set on what it may ask for; the log says what it asked for and
+# what was found, so a limit can be decided on real numbers.
+_ASK_SYSTEM = (
+    "You are DevLoops. You answered a question about a codebase from "
+    "gathered evidence. Your answer is below. After it comes the list of "
+    "places that were reached while gathering but whose code you were not "
+    "shown. Name the code you need to read to complete your answer: only "
+    "code that your answer itself says was not shown or not in the "
+    "evidence, or that it had to leave undescribed. Give each one once. "
+    "Answer with JSON only, no other text: {\"need\": [{\"symbol\": "
+    "\"name\", \"file\": \"path, or empty when you do not know it\"}]}. "
+    "To ask for a whole file, give its path in `file` and leave `symbol` "
+    "empty. When your answer is complete, answer {\"need\": []}."
+)
+
+_ADD_SYSTEM = (
+    "You are DevLoops. You answered a question about a codebase and your "
+    "answer said that some code was not shown to you. That code has now "
+    "been read and is below, after your answer. Write the part that was "
+    "missing from your answer: what this code does, at the stage of the "
+    "answer where it belongs. Write only the addition. Do not repeat what "
+    "the answer already says and do not write the answer again. Ground "
+    "every claim in the code shown here. Where the code read adds nothing "
+    "to the answer, say so in one sentence."
+)
+
+
+def _read_asked(need: list, have: set, st) -> tuple[list, list]:
+    """The bodies the writer asked for: ([(file, symbol, line, body), ...],
+    [what was not found, ...]). `have` = (file, symbol) already in the
+    evidence. A name defined in several places gives every definition."""
+    found, missing, taken = [], [], set()
+    modules = None
+    for item in need:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("symbol") or "").strip().strip("`")
+        path = str(item.get("file") or "").strip().strip("`")
+        if not sym and not path:
+            continue
+        if sym in ("", "<module>"):
+            # a whole file: its top piece, found by the end of its path
+            if modules is None:
+                modules = sorted(_decode_set(st.smembers("symbol_name:<module>")))
+            keys = [k for k in modules
+                    if path and (k[len("symbol:"):].rsplit(":", 3)[0] == path
+                                 or k[len("symbol:"):].rsplit(":", 3)[0]
+                                     .endswith("/" + path.lstrip("./")))]
+        else:
+            keys = sorted(_decode_set(st.smembers(f"symbol_name:{sym}")))
+            # the file the writer named, when one of the definitions is there
+            here = [k for k in keys
+                    if path and (k[len("symbol:"):].rsplit(":", 3)[0] == path
+                                 or k[len("symbol:"):].rsplit(":", 3)[0]
+                                     .endswith("/" + path.lstrip("./")))]
+            keys = here or keys
+        got = 0
+        for sk in keys:
+            dk = sk[len("symbol:"):]
+            p = skills_lib.parse_def_key(dk)
+            if not p or (p[0], p[1]) in have or dk in taken:
+                got += 1 if p else 0       # already in the evidence: not missing
+                continue
+            body = skills_lib.get_code(st, dk) or ""
+            if body:
+                taken.add(dk)
+                found.append((p[0], p[1], int(p[2]), body))
+                got += 1
+        if not got:
+            missing.append(f"`{sym or '<whole file>'}`" + (f" in {path}" if path else ""))
+    return found, missing
+
+
+async def _writer_asks(question: str, answer: str, leads: list[dict],
+                       skills: list[dict], writer: "LLMTarget",
+                       max_tokens: int, token_stats: Optional[dict]) -> str:
+    """One small call after the answer: which code does the answer say it
+    was not shown? Returns the text of those bodies ("" when nothing was
+    asked for, nothing was found, or the call failed)."""
+    t0 = time.time()
+    places = "\n".join(f"- {l['file']} `{l['symbol']}`" for l in leads)
+    try:
+        resp = await litellm.acompletion(
+            model=writer.model, api_key=writer.api_key,
+            api_base=writer.api_base, **_call_limits(writer, max_tokens, 0),
+            messages=[{"role": "system", "content": _ASK_SYSTEM},
+                      {"role": "user", "content":
+                          f"Question: {question}\n\nYour answer:\n{answer}"
+                          + (f"\n\nPlaces reached but not read:\n{places}"
+                             if places else "")}],
+            **dict(writer.extra_params or {}))
+        text = resp.choices[0].message.content or ""
+        cut_off = getattr(resp.choices[0], "finish_reason", "") == "length"
+        # Every complete {"symbol": ..., "file": ...} of the reply, each one
+        # once, in the order given. Read item by item, so a reply that is not
+        # valid JSON as a whole (cut off, or with text around it) still says
+        # what was asked for.
+        need, _seen, _items = [], set(), 0
+        for m in re.finditer(r"\{[^{}]*\}", text):
+            try:
+                item = json.loads(m.group(0))
+            except ValueError:
+                continue
+            if not isinstance(item, dict) or not ("symbol" in item or "file" in item):
+                continue
+            _items += 1
+            k = (str(item.get("symbol") or ""), str(item.get("file") or ""))
+            if k not in _seen:
+                _seen.add(k)
+                need.append(item)
+        if cut_off:
+            # a list that did not end is not used, and the log says what it
+            # began with
+            print(f"⚠️  second turn: the list was CUT OFF at the writer's "
+                  f"token limit ({len(text):,} chars, {_items} items, "
+                  f"{len(need)} different); nothing is added. It began with: "
+                  + ", ".join(f"`{i.get('symbol') or i.get('file')}`"
+                              for i in need[:40]))
+            return ""
+    except Exception as e:
+        print(f"⚠️  second turn: the writer could not be asked "
+              f"({_scrub(str(e))[:200]}); nothing is added")
+        return ""
+    usage = getattr(resp, "usage", None)
+    tok_in = int(getattr(usage, "prompt_tokens", 0) or 0)
+    tok_out = int(getattr(usage, "completion_tokens", 0) or 0)
+    if token_stats is not None:
+        token_stats["ask_input"] = tok_in
+        token_stats["ask_output"] = tok_out
+    t1 = time.time()
+    st = (await asyncio.to_thread(semble_start.store)
+          if os.environ.get("QA_START", "index") == "semble"
+          else _redis_clients()[0])
+    have = {(s.get("file_path") or "", s.get("symbol") or "") for s in skills}
+    found, missing = await asyncio.to_thread(_read_asked, need, have, st)
+    chars = sum(len(b) for _f, _s, _l, b in found)
+    print(f"🔁 second turn: the writer asked for {len(need)} "
+          f"({tok_in:,} tokens in, {tok_out:,} out, {t1 - t0:.1f}s); "
+          f"read {len(found)} bodies, {chars:,} chars in {time.time() - t1:.2f}s"
+          + (f"; not found: {', '.join(missing)}" if missing else ""))
+    for item in need:
+        print(f"   🔁 asked: `{item.get('symbol') or '<whole file>'}`"
+              + (f" in {item.get('file')}" if item.get("file") else ""))
+    for f, s, l, b in found:
+        print(f"   🔁 read: {f} `{s}` (line {l}, {len(b):,} chars)")
+    if not found:
+        return ""
+    parts = ["### Code read after your answer"]
+    for f, s, l, b in found:
+        guard, code = _split_guard(b)
+        parts.append(f"#### {f} `{s}` (line {l})\n"
+                     + (f"Preprocessor context (DevLoops annotation, not a "
+                        f"file line): {guard}\n" if guard else "")
+                     + f"```\n{code.rstrip()}\n```")
+    if missing:
+        parts.append("Asked for but not found in the repository: "
+                     + ", ".join(missing) + ". Do not state what they contain.")
+    return "\n\n".join(parts)
+
+
+async def _writer_adds(question: str, answer: str, asked: str,
+                       writer: "LLMTarget", max_tokens: int,
+                       token_stats: Optional[dict]):
+    """The second small call: the writer writes what was missing from its
+    answer, from the bodies just read. Gives the text piece by piece."""
+    t0, out = time.time(), 0
+    try:
+        stream = await litellm.acompletion(
+            model=writer.model, api_key=writer.api_key,
+            api_base=writer.api_base, **_call_limits(writer, max_tokens, 0.2),
+            messages=[{"role": "system", "content": _ADD_SYSTEM},
+                      {"role": "user", "content":
+                          f"Question: {question}\n\nYour answer:\n{answer}"
+                          f"\n\n{asked}"}],
+            stream=True, stream_options={"include_usage": True},
+            **dict(writer.extra_params or {}))
+        async for chunk in stream:
+            if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
+                out += len(chunk.choices[0].delta.content)
+                yield chunk.choices[0].delta.content
+            if token_stats is not None and getattr(chunk, "usage", None):
+                token_stats["add_input"] = int(chunk.usage.prompt_tokens or 0)
+                token_stats["add_output"] = int(chunk.usage.completion_tokens or 0)
+    except Exception as e:
+        print(f"⚠️  second turn: the addition could not be written "
+              f"({_scrub(str(e))[:200]})")
+    print(f"🔁 second turn: addition of {out:,} chars in {time.time() - t0:.1f}s"
+          + (f" ({token_stats.get('add_input', 0):,} tokens in, "
+             f"{token_stats.get('add_output', 0):,} out)" if token_stats else ""))
+
 async def _ask_internal_stream(req: AskRequest, max_tokens: int = 27000):
     if not req.question.strip():
         yield _sse_event({"type": "error", "message": "Question cannot be empty"})
@@ -4131,20 +5212,7 @@ async def _ask_internal_stream(req: AskRequest, max_tokens: int = 27000):
     # The LLM from .env. One call writes the answer, with reasoning ON;
     # Jev does all the searching.
     try:
-        target = _llm_target()
-        writer = LLMTarget(
-            provider     = target.provider,
-            model        = target.model,
-            api_key      = target.api_key,
-            api_base     = target.api_base,
-            # WRITER_REASONING=none: the writer answers without thinking
-            # first (speed mode). Default "high", as before.
-            extra_params = ({} if target.provider == "anthropic"
-                            else _no_think_params(target)
-                            if os.environ.get("WRITER_REASONING", "high") == "none"
-                            else {"reasoning_effort": "high",
-                                  "allowed_openai_params": ["reasoning_effort"]}),
-        )
+        writer = _answer_writer()
     except MissingSecret as e:
         yield _sse_event({
             "type": "error",
@@ -4160,11 +5228,17 @@ async def _ask_internal_stream(req: AskRequest, max_tokens: int = 27000):
         yield _sse_event({"type": "done"})
         return
 
-    if not os.environ.get("OPENROUTER_API_KEY"):
+    if not JEV_KEY:
         yield _sse_event({"type": "error", "message":
-            "Questions need OPENROUTER_API_KEY on the server (Jev gathers the evidence)."})
+            "Questions need the judge's key (Jev gathers the evidence). "
+            "Save it in Settings."})
         yield _sse_event({"type": "done"})
         return
+
+    try:
+        target = _llm_target()
+    except Exception:
+        target = None                    # only CHAIN_JUDGE=llm needs it
 
     yield _sse_event({"type": "status", "message": "Searching relevant skills..."})
 
@@ -4209,7 +5283,9 @@ async def _ask_internal_stream(req: AskRequest, max_tokens: int = 27000):
                             for l in _start_leads))
         sources_payload = [
             {
-                "skill_id":     s["skill_id"],
+                "skill_id":     (s["skill_id"] or s.get("def_key")
+                                 or f"{s['file_path']} {s['symbol']} "
+                                    f"{s.get('body_sha256', '')}"),
                 "name":         s["name"],
                 "file_path":    s["file_path"],
                 "score":        s["score"],
@@ -4242,6 +5318,25 @@ async def _ask_internal_stream(req: AskRequest, max_tokens: int = 27000):
                     _t_first = time.time()
                 _answer_text.append(json.loads(event[6:]).get("text") or "")
             yield event
+        # WRITER_SECOND_TURN=1: after the answer, the writer says which code
+        # the answer was missing; it is read, and the writer adds that part
+        # below the answer (see _writer_asks() and _writer_adds()).
+        if (context and "".join(_answer_text).strip()
+                and os.environ.get("WRITER_SECOND_TURN", "0") == "1"):
+            yield _sse_event({"type": "status",
+                              "message": "Reading what the answer was missing..."})
+            _answer_1 = "".join(_answer_text)
+            _asked = await _writer_asks(req.question, _answer_1, _start_leads,
+                                        skills, writer, max_tokens, token_stats)
+            if _asked:
+                _head = ("\n\n---\n\n### Added after reading the code the "
+                         "answer was missing\n\n")
+                _answer_text.append(_head)
+                yield _sse_event({"type": "answer_chunk", "text": _head})
+                async for _piece in _writer_adds(req.question, _answer_1, _asked,
+                                                 writer, max_tokens, token_stats):
+                    _answer_text.append(_piece)
+                    yield _sse_event({"type": "answer_chunk", "text": _piece})
         _t_w1 = time.time()
         _answer_chars = sum(len(t) for t in _answer_text)
         _print_seed_report((_ginfo.get("expand") or {}).get("per_seed") or [],
@@ -4256,6 +5351,10 @@ async def _ask_internal_stream(req: AskRequest, max_tokens: int = 27000):
         _gen_secs = _t_w1 - _t_w0
         metrics = {
             "search_secs": _ginfo.get("search_secs"),
+            "index_secs": (_ginfo.get("semble") or {}).get("index_secs"),
+            "index_how": (_ginfo.get("semble") or {}).get("index_how"),
+            "cut_secs": (_ginfo.get("semble") or {}).get("cut_secs"),
+            "cut_files": (_ginfo.get("semble") or {}).get("cut_files"),
             "select_secs": _sel.get("secs"), "select_cost": _sel.get("cost"),
             "select_calls": _sel.get("scored"), "seeds": _sel.get("kept"),
             "expand_secs": _exp.get("secs"), "expand_cost": _exp.get("cost"),
@@ -4351,9 +5450,59 @@ PROVIDER_DEFAULTS = {
 
 _llm_cache: Optional[LLMTarget] = None
 
+# (QA_START=semble) Semble turns a query into one point by averaging its
+# words, so a long question with several parts finds only its largest part.
+# The writer model rewrites the question as one short query per part.
+REPHRASE_FOR_SEARCH = """You prepare search queries for a code search engine that matches words. It averages the words of a query into one point, so a long question with several parts finds only its largest part.
+
+Split the question into its separate parts and write each part as one rich search query, one per line. A part is one thing the question asks. When one sentence lists several actions after the same words, each action is its own part: "how does the client connect, log in and send a request" is three parts.
+- Each query must stand alone: repeat in it the thing the question is about, and replace words like "it" or "this" with what they point to.
+- Keep every word of the question that names a thing, an action or a quality, exactly as it is written, in the query of the part it belongs to, and keep the question's own way of asking: a full question, not a list of keywords. DO NOT shorten a part to its topic. Leave out nothing.
+- Do not add names of functions, files or settings that are not in the question: you have not seen the code.
+- A question with one part gives one query.
+Answer with the queries only, one per line, and nothing else."""
+
+
+async def _search_queries(question: str) -> tuple[list[str], float]:
+    """The queries Semble is searched with, and the seconds the rewriting
+    took. The whole question is always the first query, so nothing that is
+    found without the rewriting is lost. SEMBLE_REPHRASE=0: the whole
+    question only, as before."""
+    if os.environ.get("SEMBLE_REPHRASE", "1") == "0":
+        return [question], 0.0
+    t0, parts = time.time(), []
+    try:
+        target = _llm_target()
+        resp = await litellm.acompletion(
+            model=target.model, api_key=target.api_key,
+            api_base=target.api_base, **_call_limits(target, 4000, 0),
+            messages=[{"role": "system", "content": REPHRASE_FOR_SEARCH},
+                      {"role": "user", "content": question}],
+            **{**(target.extra_params or {}), **_level_params(target, "none")})
+        for line in (resp.choices[0].message.content or "").splitlines():
+            line = re.sub(r"^\s*(?:[-*\u2022]|\d+[.)])\s*", "", line).strip()
+            if line and line != question and line not in parts:
+                parts.append(line)
+    except Exception as e:
+        print(f"\u26a0\ufe0f  the question could not be rewritten for the search "
+              f"({type(e).__name__}: {_scrub(str(e))[:160]}): "
+              f"the whole question is searched, as before")
+    secs = round(time.time() - t0, 2)
+    print(f"\U0001f9e9 search queries ({len(parts)} from the writer model in {secs}s) "
+          f"+ the whole question:")
+    for p in parts:
+        print(f"   \U0001f9e9 {p}")
+    return [question] + parts, secs
+
 def _llm_target() -> LLMTarget:
-    """The writer/judge model, from .env: LLM_PROVIDER + LLM_API_KEY
-    (+ optional LLM_MODEL / LLM_API_BASE)."""
+    """The model of the guard and the checks: the one the app's Settings
+    chose for them, and with none chosen the built-in one."""
+    return _role_target("GUARD") or _built_in_target()
+
+
+def _built_in_target() -> LLMTarget:
+    """The built-in model, from .env: LLM_PROVIDER + LLM_API_KEY (+ optional
+    LLM_MODEL / LLM_API_BASE)."""
     global _llm_cache
     if _llm_cache is not None:
         return _llm_cache
@@ -4393,7 +5542,7 @@ def _llm_target() -> LLMTarget:
 
 @app.get("/", response_class=HTMLResponse)
 def qa_page():
-    return HTMLResponse(HTML)
+    return HTMLResponse(app_page.PAGE)
 
 @app.get("/api/skills/{skill_id}")
 async def skill_detail(skill_id: str, to_commit: str = ""):
@@ -7133,14 +8282,51 @@ def _snippet(body: str, pattern: str, is_regex: bool, first_line: int, around: i
     return {"hit_line": None, "snippet": ""}
 
 
+class ReadAskedRequest(BaseModel):
+    need: list[dict]          # [{"symbol": "name", "file": "path or empty"}]
+
+
+@app.post("/api/read_asked")
+async def api_read_asked(req: ReadAskedRequest):
+    """The code named in `need`, read from the current repository by name,
+    with no judge call: what the writer's second turn reads (_read_asked),
+    for a caller that runs its own writer. A name defined in several places
+    gives every definition; an empty symbol with a file gives the file."""
+    st = (await asyncio.to_thread(semble_start.store)
+          if os.environ.get("QA_START", "index") == "semble"
+          else _redis_clients()[0])
+    found, missing = await asyncio.to_thread(_read_asked, req.need, set(), st)
+    return {"found": [{"file": f, "symbol": s, "line": l,
+                       "code": _BLANK_MARKER_RE.sub("", b)}
+                      for f, s, l, b in found],
+            "missing": missing}
+
+class ReadAskedRequest(BaseModel):
+    need: list[dict]          # [{"symbol": "name", "file": "path or empty"}]
+
+@app.post("/api/read_asked")
+async def api_read_asked(req: ReadAskedRequest):
+    """The code named in `need`, read from the current repository by name,
+    with no judge call: what the writer's second turn reads (_read_asked),
+    for a caller that runs its own writer. A name defined in several places
+    gives every definition; an empty symbol with a file gives the file."""
+    st = (await asyncio.to_thread(semble_start.store)
+          if os.environ.get("QA_START", "index") == "semble"
+          else _redis_clients()[0])
+    found, missing = await asyncio.to_thread(_read_asked, req.need, set(), st)
+    return {"found": [{"file": f, "symbol": s, "line": l,
+                       "code": _BLANK_MARKER_RE.sub("", b)}
+                      for f, s, l, b in found],
+            "missing": missing}
+
 @app.post("/api/retrieve")
 async def api_retrieve(req: RetrieveRequest):
     """The question page's retrieval without the answer: embeddings →
     Jev scoring → Jev chains. Returns the evidence bodies with coordinates."""
     if not req.question.strip():
         raise HTTPException(400, "question is empty")
-    if not os.environ.get("OPENROUTER_API_KEY"):
-        raise HTTPException(400, "OPENROUTER_API_KEY is not set (Jev gathers the evidence)")
+    if not JEV_KEY:
+        raise HTTPException(400, "the judge's key is not set (Jev gathers the evidence)")
     org_redis, org_redis_binary = _redis_clients()
     as_of, window = None, ""
     if req.from_commit and req.to_commit:
@@ -7334,6 +8520,9 @@ async def ask_stream(req: AskRequest):
 import sys
 import guard
 guard.attach(app, sys.modules[__name__])
+import semble_start
+semble_start.attach(app, sys.modules[__name__])
+app_page.attach(app, sys.modules[__name__])
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────

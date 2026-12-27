@@ -848,6 +848,8 @@ function renderMetrics(m) {
   const usd = v => (v == null ? '' : ` ($${Number(v).toFixed(3)})`);
   const n   = v => (v == null ? '–' : Number(v).toLocaleString());
   const parts = [
+    `index <b>${s(m.index_secs)}</b>` + (m.index_how ? ` (${m.index_how})` : ''),
+    `cutting <b>${s(m.cut_secs)}</b>` + (m.cut_files ? ` · ${n(m.cut_files)} files cut` : ''),
     `search <b>${s(m.search_secs)}</b>`,
     `Jev scoring <b>${s(m.select_secs)}</b>${usd(m.select_cost)} · ${n(m.select_calls)} judged, ${n(m.seeds)} seeds`,
     `chains <b>${s(m.expand_secs)}</b>${usd(m.expand_cost)} · ${n(m.expand_calls)} judged`

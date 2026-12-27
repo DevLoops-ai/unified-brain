@@ -1,0 +1,16 @@
+# The container in which a repository's tests are run. Read by
+# rp_agent/discovery.py; these are settings of mini-swe-agent's Docker
+# environment.
+environment:
+  environment_class: rp_agent.docker_plus.DockerPlus
+  # image, cwd, timeout and interpreter are set by the program
+  pull_timeout: 3600      # the image may have to be downloaded first
+  container_timeout: 2h
+  # no network: the benchmark's rule for the agent's time
+  run_args: ["--rm", "--platform", "linux/amd64", "--network", "none", "--entrypoint", ""]
+  env:
+    PAGER: cat
+    MANPAGER: cat
+    LESS: -R
+    PIP_PROGRESS_BAR: "off"
+    TQDM_DISABLE: "1"
