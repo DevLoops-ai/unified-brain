@@ -129,7 +129,8 @@ DeepSeek V4.1 Flash).
 | Passed after turn 1 | 69 (94.5%) | 70 (95.9%) |
 | Passed at the end | 72 (98.6%) | 72 (98.6%) |
 | Gained / lost | 3 / 0 | 2 / 0 |
-| Cost a task | $0.5946 | $0.5664 |
+| Cost of turn 1, a task | $0.2017 | $0.2001 |
+| Cost of all turns, a task | $0.5946 | $0.5664 |
 
 Agent time: 276.3 s a task on average, 225 s at the median.
 
