@@ -169,7 +169,7 @@ Each answer gets five marks from 1 to 10, summed to 50.
 
 How to read it:
 
-- 3.18 points above the published agent figure, with a small writer that does
+- 3.18 points above the published agent figure, with a medium writer that does
   not reason, at 14.1 seconds a question.
 - Correctness is the strongest of the five marks: 9.53 of 10 on average.
 - The judges differ. Our answers were marked by Claude on the benchmark's own
